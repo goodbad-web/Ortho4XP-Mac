@@ -10,8 +10,10 @@ import tempfile
 import re
 import traceback
 import multiprocessing
+import signal
 import uuid
 from contextlib import contextmanager, nullcontext
+from copy import deepcopy
 from itertools import count
 import O4_UI_Utils as UI
 import O4_File_Names as FNAMES
@@ -53,6 +55,8 @@ max_parallel_tiles = 1
 
 _BUILD_TRANSACTION_MARKER = ".Ortho4XP_build_recovery.json"
 _BUILD_TRANSACTION_JOURNAL = _BUILD_TRANSACTION_MARKER + ".journal"
+_MUXP_MANIFEST = "Ortho4XP_muxp.json"
+_DIRECT_DDS_TIMEOUT_SECONDS = 15 * 60
 _LEGACY_MASK_PATTERN = re.compile(r"^-?\d+_-?\d+\.png$")
 _DISTANCE_MASK_PATTERN = re.compile(r"^-?\d+_-?\d+_dist\.png$")
 _MASK_TEXTURE_PATTERN = re.compile(r"^-?\d+_-?\d+_.+_ZL\d+\.png$")
@@ -144,49 +148,58 @@ def _tensorops_estimated_dds_bytes(spec):
     return header_bytes + payload_bytes
 
 
-def _run_tensorops_child(command):
-    """Run one TensorOps child and return its output plus child RSS."""
-    process = subprocess.Popen(
-        command,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
-    try:
-        output = process.stdout.read() if process.stdout is not None else ""
-        if hasattr(os, "wait4"):
-            while True:
-                try:
-                    _, wait_status, usage = os.wait4(process.pid, 0)
+def _run_direct_dds_child(command):
+    """Run a direct-DDS chunk with cancellation, a deadline and child RSS."""
+    timing = {"peak_rss_mb": 0.0, "rss_scope": "unavailable"}
+    if UI.is_cancel_requested():
+        timing["stop_reason"] = "cancelled"
+        return subprocess.CompletedProcess(command, 1, ""), timing
+
+    # A file lets the child write logs freely while the parent polls wait4.
+    with tempfile.TemporaryFile(mode="w+t", errors="replace") as output:
+        process = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT)
+        deadline = time.monotonic() + _DIRECT_DDS_TIMEOUT_SECONDS
+        can_wait4 = hasattr(os, "wait4")
+        try:
+            while process.returncode is None:
+                if can_wait4:
+                    try:
+                        pid, status, usage = os.wait4(process.pid, os.WNOHANG)
+                    except InterruptedError:
+                        continue
+                    if pid:
+                        process.returncode = os.waitstatus_to_exitcode(status)
+                        divisor = 1024**2 if sys.platform == "darwin" else 1024
+                        timing.update(
+                            peak_rss_mb=usage.ru_maxrss / divisor,
+                            rss_scope="child_wait4",
+                        )
+                        break
+                elif process.poll() is not None:
                     break
-                except InterruptedError:
-                    continue
-            if hasattr(os, "waitstatus_to_exitcode"):
-                returncode = os.waitstatus_to_exitcode(wait_status)
-            elif os.WIFEXITED(wait_status):
-                returncode = os.WEXITSTATUS(wait_status)
-            elif os.WIFSIGNALED(wait_status):
-                returncode = -os.WTERMSIG(wait_status)
-            else:
-                returncode = 1
-            process.returncode = returncode
-            rss = float(usage.ru_maxrss)
-            if sys.platform == "darwin":
-                rss /= 1024.0 * 1024.0
-            else:
-                rss /= 1024.0
-            rss_scope = "child_wait4"
-        else:
-            returncode = process.wait()
-            rss = 0.0
-            rss_scope = "unavailable"
-    finally:
-        if process.stdout is not None:
-            process.stdout.close()
-    return (
-        subprocess.CompletedProcess(command, returncode, output),
-        {"peak_rss_mb": rss, "rss_scope": rss_scope},
-    )
+                if UI.is_cancel_requested():
+                    timing["stop_reason"] = "cancelled"
+                elif time.monotonic() >= deadline:
+                    timing["stop_reason"] = "ashelper_timeout"
+                if "stop_reason" in timing:
+                    if can_wait4:
+                        # Popen.kill() calls poll() on POSIX, which can reap
+                        # the child before wait4 can collect its peak RSS.
+                        try:
+                            os.kill(process.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                    else:
+                        process.kill()
+                time.sleep(0.2)
+        except BaseException:
+            process.kill()
+            process.wait()
+            raise
+        output.seek(0)
+        return subprocess.CompletedProcess(
+            command, process.returncode, output.read()
+        ), timing
 
 
 def _tensorops_memory_plan(specs, max_workers=None, chunk_size=8):
@@ -430,6 +443,15 @@ class _BuildTransaction:
     def _snapshot_kind_root(self, snapshot_name, kind):
         return os.path.join(self._staging_root(kind), snapshot_name, kind)
 
+    @contextmanager
+    def active_for(self, tile):
+        """Keep nested stages inside this transaction's recovery boundary."""
+        tile._build_transaction_root = self.root
+        try:
+            yield
+        finally:
+            del tile._build_transaction_root
+
     def _snapshot_initial_outputs(self):
         previous_overlay_active = self.overlay_active
         self.overlay_active = self.include_overlay
@@ -541,7 +563,7 @@ class _BuildTransaction:
         for path in (dsf_base, dsf_base + ".bak", dsf_base + ".tmp"):
             if os.path.isfile(path):
                 paths.append(("tile", path))
-        muxp_manifest = os.path.join(self.build_dir, "Ortho4XP_muxp.json")
+        muxp_manifest = os.path.join(self.build_dir, _MUXP_MANIFEST)
         if os.path.isfile(muxp_manifest):
             paths.append(("tile", muxp_manifest))
 
@@ -670,8 +692,7 @@ class _BuildTransaction:
                 source_path = os.path.join(dir_path, name)
                 relative_path = os.path.relpath(source_path, source_root)
                 destination_path = os.path.join(self.build_dir, relative_path)
-                os.makedirs(os.path.dirname(destination_path), exist_ok=True)
-                os.replace(source_path, destination_path)
+                self._publish_snapshot_file(source_path, destination_path)
 
     def restore_snapshot(self, snapshot_name):
         self.discard_current("before-restore")
@@ -804,6 +825,7 @@ class _BuildTransaction:
             self.marker_path,
             self.marker_path + ".tmp",
             getattr(self, "journal_path", self.marker_path + ".journal"),
+            os.path.join(self.build_dir, _MUXP_MANIFEST + ".tmp"),
         ):
             try:
                 os.remove(path)
@@ -1538,7 +1560,7 @@ def _shared_memory_spec(spec, budget, generation, max_buffer_bytes=0):
     The path-based request remains present as a compatibility fallback.  The
     ASHelper shared transport reads only the versioned descriptors below.
     """
-    request = spec["request"]
+    request = dict(spec["request"])
     if request.get("mask") not in (None, "none", ""):
         return None
     if any(
@@ -1723,12 +1745,18 @@ class _StreamingConversionRunner:
         # The resident server owns the GPU lane. CPU fallback workers must not
         # independently initialize Metal for the same tile.
         worker_gpu = self.effective_gpu and self.gpu_server is None
-        self.config_data = _conversion_worker_config(tile, worker_gpu)
-        self.pool = ReusableMultiprocessingPool(
-            max(1, int(getattr(tile, "max_convert_slots", max_convert_slots))),
-            init_func=IMG.init_worker,
-            init_args=self.config_data,
-        )
+        pool_started = False
+        try:
+            self.config_data = _conversion_worker_config(tile, worker_gpu)
+            self.pool = ReusableMultiprocessingPool(
+                max(1, int(getattr(tile, "max_convert_slots", max_convert_slots))),
+                init_func=IMG.init_worker,
+                init_args=self.config_data,
+            )
+            pool_started = True
+        finally:
+            if not pool_started and self._owns_gpu_server:
+                self.gpu_server.close()
         self.progress = {"done": 0, "bar": 3, "message": "Converting DDS textures"}
         self.scheduler = TileConversionScheduler(
             dispatch_cpu=self._dispatch_cpu,
@@ -1879,47 +1907,7 @@ class _StreamingConversionRunner:
             for result in response.get("results", [])
             if isinstance(result, dict)
         }
-        if transport == "shared_memory":
-            shared_protocol_errors = {
-                "unsupported_transport",
-                "stale_generation",
-                "invalid_shared_task",
-                "shared_memory_descriptor_invalid",
-                "shared_memory_geometry_invalid",
-                "shared_input_invalid",
-                "shared_output_invalid",
-            }
-            protocol_failure = any(
-                result.get("error") in shared_protocol_errors
-                for result in response_by_id.values()
-                if isinstance(result, dict)
-            )
-            if protocol_failure:
-                # The ASHelper process answered, so preserve the resident GPU
-                # server and downgrade only the transport for this tile.
-                self.shared_memory_enabled = False
-                if self.metrics is not None:
-                    self.metrics.increment("shared_memory_fallback")
-                for spec in path_specs:
-                    path_request = dict(spec["request"])
-                    path_request.pop("input_shared_memory", None)
-                    path_request.pop("output_shared_memory", None)
-                    path_request.pop("generation", None)
-                    spec["request"] = path_request
-                specs = path_specs
-                transport = "path"
-                response = self.gpu_server.convert_batch(
-                    [spec["request"] for spec in specs],
-                    gpu=True,
-                    parallelism=self.gpu_parallelism,
-                    transport="path",
-                    server_session_id=self.shared_memory_session_id,
-                )
-                response_by_id = {
-                    result.get("id"): result
-                    for result in response.get("results", [])
-                    if isinstance(result, dict)
-                }
+        path_retry_ids = set()
         if transport == "shared_memory":
             retry_specs = []
             for spec in specs:
@@ -1940,6 +1928,61 @@ class _StreamingConversionRunner:
                 for result in retry_response.get("results", []):
                     if isinstance(result, dict) and result.get("id"):
                         response_by_id[result["id"]] = result
+            shared_protocol_errors = {
+                "unsupported_transport",
+                "stale_generation",
+                "invalid_shared_task",
+                "shared_memory_descriptor_invalid",
+                "shared_memory_geometry_invalid",
+                "shared_input_invalid",
+                "shared_output_invalid",
+                "shared_memory_unavailable",
+            }
+            requested_ids = {spec["task_id"] for spec in specs}
+            batch_transport_failure = False
+            for task_id, result in response_by_id.items():
+                error = str(result.get("error") or "")
+                if not result.get("ok") and (
+                    error in shared_protocol_errors
+                    or error.startswith("shared_memory_unavailable:")
+                ):
+                    if task_id in requested_ids:
+                        path_retry_ids.add(task_id)
+                    else:
+                        batch_transport_failure = True
+            if batch_transport_failure:
+                path_retry_ids.update(
+                    task_id for task_id in requested_ids
+                    if not response_by_id.get(task_id, {}).get("ok")
+                )
+            if path_retry_ids:
+                # Keep the resident GPU server, but downgrade failed items
+                # and use path transport in subsequent batches.
+                self.shared_memory_enabled = False
+                if self.metrics is not None:
+                    self.metrics.increment("shared_memory_fallback")
+                retry_requests = [
+                    spec["request"] for spec in path_specs
+                    if spec["task_id"] in path_retry_ids
+                ]
+                retry_specs = [
+                    spec for spec in shared_specs
+                    if spec["task_id"] in path_retry_ids
+                ]
+                for spec in retry_specs:
+                    self._shared_specs_inflight.remove(spec)
+                    self._release_shared_spec(spec)
+                if retry_requests:
+                    response = self.gpu_server.convert_batch(
+                        retry_requests,
+                        gpu=True,
+                        parallelism=self.gpu_parallelism,
+                        transport="path",
+                        server_session_id=self.shared_memory_session_id,
+                    )
+                    for result in response.get("results", []):
+                        if isinstance(result, dict) and result.get("id") in path_retry_ids:
+                            response_by_id[result["id"]] = result
         normalized = {}
         for spec in specs:
             task_id = spec["task_id"]
@@ -1947,7 +1990,7 @@ class _StreamingConversionRunner:
             ok = bool(result.get("ok"))
             error = result.get("error")
             if ok:
-                if transport == "shared_memory":
+                if transport == "shared_memory" and task_id not in path_retry_ids:
                     used_bytes = int(result.get("used_bytes", 0) or 0)
                     payload = spec["output_region"].read(used_bytes)
                     valid, validation_error = IMG.validate_dds_bytes(
@@ -2097,6 +2140,41 @@ def _activate_dsf(dsf_tmp_path, dsf_path):
         if had_existing and not os.path.exists(dsf_path) and os.path.exists(backup_path):
             os.replace(backup_path, dsf_path)
         raise
+
+
+def _apply_staged_muxp(tile, dsf_path):
+    """Prepare the MUXP manifest before the staged DSF can be activated."""
+    staged_path = dsf_path + ".tmp"
+    transaction_root = getattr(tile, "_build_transaction_root", None)
+    if transaction_root is not None:
+        backup_source = os.path.join(
+            transaction_root, "initial", "tile",
+            os.path.relpath(dsf_path, tile.build_dir),
+        )
+    else:
+        backup_source = dsf_path
+    backup_directory = (
+        nullcontext()
+        if os.path.isfile(backup_source)
+        else tempfile.TemporaryDirectory(
+            prefix=".o4xp-pre-muxp-", dir=transaction_root or os.path.dirname(dsf_path)
+        )
+    )
+    manifest_tmp = os.path.join(tile.build_dir, _MUXP_MANIFEST + ".tmp")
+    try:
+        with backup_directory as directory:
+            if directory is not None:
+                backup_source = os.path.join(directory, os.path.basename(dsf_path))
+                # The engine can rewrite the staged file in place.
+                shutil.copy2(staged_path, backup_source)
+            MUXP.apply_to_staged_dsf(tile, staged_path)
+            MUXP.backup_existing_dsf(tile, backup_source)
+            MUXP.publish_manifest(tile)
+    finally:
+        try:
+            os.remove(manifest_tmp)
+        except FileNotFoundError:
+            pass
 
 
 def _sync_terrain_load_centers(tile, validated_dimensions=None):
@@ -2373,14 +2451,10 @@ def _run_metalfx_direct_dds_batch(as_helper, specs, worker_limit=2, chunk_size=8
         try:
             with os.fdopen(request_fd, "w", encoding="utf-8") as stream:
                 json.dump(request, stream, separators=(",", ":"))
-            result = subprocess.run(
-                [as_helper, "--metalfx-spatial-dds-batch", request_path],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                check=False,
+            result, timing = _run_direct_dds_child(
+                [as_helper, "--metalfx-spatial-dds-batch", request_path]
             )
-            return chunk, result
+            return chunk, result, timing.get("stop_reason")
         finally:
             try:
                 os.remove(request_path)
@@ -2405,7 +2479,7 @@ def _run_metalfx_direct_dds_batch(as_helper, specs, worker_limit=2, chunk_size=8
         completed = 0
         for future in as_completed(futures):
             try:
-                chunk, batch_result = future.result()
+                chunk, batch_result, stop_reason = future.result()
             except Exception as error:
                 # A failed child launch must not prevent other chunks from
                 # publishing their already validated DDS files.
@@ -2455,6 +2529,7 @@ def _run_metalfx_direct_dds_batch(as_helper, specs, worker_limit=2, chunk_size=8
                 if not valid:
                     reason = (
                         fields.get("fallback_reason")
+                        or stop_reason
                         or (f"ashelper_exit_{batch_result.returncode}"
                             if batch_result.returncode else None)
                         or dds_error
@@ -2555,6 +2630,9 @@ def _run_tensorops_direct_dds_batch(
 
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
+    # A texture output can only be published once, regardless of how many
+    # requests refer to it.
+    specs = list({spec["final_path"]: spec for spec in specs}.values())
     chunk_size = max(1, int(chunk_size))
     chunks = [
         specs[index : index + chunk_size]
@@ -2593,11 +2671,10 @@ def _run_tensorops_direct_dds_batch(
         )
 
     def mark_failed(spec, reason):
-        if spec["item"] not in stats["failed_items"]:
-            stats["batch_failed"] += 1
-            stats["failed_items"].append(spec["item"])
-            stats["failed_specs"].append(spec)
-            record_reason(reason)
+        stats["batch_failed"] += 1
+        stats["failed_items"].append(spec["item"])
+        stats["failed_specs"].append(spec)
+        record_reason(reason)
         try:
             os.remove(spec["temporary_path"])
         except OSError:
@@ -2620,7 +2697,7 @@ def _run_tensorops_direct_dds_batch(
             with os.fdopen(request_fd, "w", encoding="utf-8") as stream:
                 request_fd = None
                 json.dump(request, stream, separators=(",", ":"))
-            result, timing = _run_tensorops_child(
+            result, timing = _run_direct_dds_child(
                 [as_helper, "--tensorops-dds-batch", request_path]
             )
             return chunk, result, timing, None
@@ -2644,7 +2721,9 @@ def _run_tensorops_direct_dds_batch(
                 mark_failed(spec, reason)
             return reason
 
+        stop_reason = None
         if timing is not None:
+            stop_reason = timing.get("stop_reason")
             stats["peak_rss_mb"] = max(
                 stats["peak_rss_mb"], float(timing.get("peak_rss_mb", 0.0))
             )
@@ -2711,6 +2790,7 @@ def _run_tensorops_direct_dds_batch(
             if not valid:
                 reason = (
                     fields.get("fallback_reason")
+                    or stop_reason
                     or signal_reason
                     or (f"ashelper_exit_{result.returncode}" if result.returncode else None)
                     or dds_error
@@ -2733,10 +2813,7 @@ def _run_tensorops_direct_dds_batch(
                 if fields.get("fallback_reason"):
                     record_reason(fields["fallback_reason"])
 
-        if result.returncode < 0:
-            for spec in chunk[len(item_lines):]:
-                mark_failed(spec, signal_reason or f"process_signal_{abs(result.returncode)}")
-        return signal_reason
+        return stop_reason or signal_reason
 
     os.makedirs(os.path.join(UI.Ortho4XP_dir, "tmp"), exist_ok=True)
     completed = 0
@@ -2804,6 +2881,8 @@ def download_textures(
     download_queue,
     convert_queue=None,
     conversion_submit=None,
+    *,
+    producer_done=None,
 ):
     UI.vprint(1, "-> Opening download queue with", max_download_slots, "workers.")
 
@@ -2829,6 +2908,10 @@ def download_textures(
         progress=dico_dl_progress,
     )
 
+    if producer_done is not None:
+        producer_done.wait()
+        for _ in dl_workers:
+            download_queue.put("quit")
     download_success = parallel_join(dl_workers)
 
     if UI.is_cancel_requested():
@@ -2907,6 +2990,7 @@ def build_tile(tile, persist_config=True):
     standalone_transaction = None
     if not UI.is_building_all:
         UI.initialize_build_log(tile.build_dir, tile)
+    if not UI.is_building_all and getattr(tile, "_build_transaction_root", None) is None:
         if not _recover_build_transaction(tile):
             UI.exit_message_and_bottom_line(
                 UI.ui_text(
@@ -2934,7 +3018,13 @@ def build_tile(tile, persist_config=True):
             return 0
     result = 0
     try:
-        result = _build_tile(tile, persist_config=persist_config)
+        context = (
+            standalone_transaction.active_for(tile)
+            if standalone_transaction is not None
+            else nullcontext()
+        )
+        with context:
+            result = _build_tile(tile, persist_config=persist_config)
         return result
     finally:
         _finish_standalone_build_transaction(
@@ -3038,6 +3128,7 @@ def _build_tile(tile, persist_config=True):
 
     download_queue = queue.Queue()
     convert_queue = queue.Queue()
+    download_producer_done = threading.Event()
     streaming_enabled = bool(
         getattr(tile, "enable_streaming_conversion", enable_streaming_conversion)
         and not skip_downloads
@@ -3054,7 +3145,7 @@ def _build_tile(tile, persist_config=True):
         try:
             dsf_state["result"] = DSF.build_dsf(tile, download_queue)
         except Exception as error:
-            dsf_state["error"] = error
+            dsf_state["error"] = repr(error)
             UI.vprint(0, "ERROR: DSF worker failed:", error)
 
     def run_downloads():
@@ -3064,9 +3155,10 @@ def _build_tile(tile, persist_config=True):
                 download_queue,
                 convert_queue if not streaming_enabled else None,
                 streaming_runner.submit if streaming_runner is not None else None,
+                producer_done=download_producer_done,
             )
         except Exception as error:
-            download_state["error"] = error
+            download_state["error"] = repr(error)
             UI.vprint(0, "ERROR: Download worker failed:", error)
 
     build_dsf_thread = threading.Thread(
@@ -3098,8 +3190,7 @@ def _build_tile(tile, persist_config=True):
             convert_launched = True
     build_dsf_thread.join()
     if download_launched:
-        for _ in range(max_download_slots):
-            download_queue.put("quit")
+        download_producer_done.set()
         download_thread.join()
     if streaming_runner is not None:
         try:
@@ -4210,17 +4301,20 @@ def _build_tile(tile, persist_config=True):
     )
     try:
         if MUXP.enabled(tile):
-            MUXP.apply_to_staged_dsf(tile, dsf_file_name + ".tmp")
-            MUXP.backup_existing_dsf(tile, dsf_file_name)
+            _apply_staged_muxp(tile, dsf_file_name)
         if performance_metrics is None:
             _activate_dsf(dsf_file_name + ".tmp", dsf_file_name)
         else:
             with performance_metrics.stage("DSF activation"):
                 _activate_dsf(dsf_file_name + ".tmp", dsf_file_name)
-        if MUXP.enabled(tile):
-            MUXP.publish_manifest(tile)
     except Exception as error:
-        UI.vprint(0, "ERROR: could not activate DSF/MUXP output; existing tile was preserved:", error)
+        UI.vprint(
+            0,
+            UI.ui_text(
+                "ERROR: Could not activate DSF/MUXP output: {}".format(error),
+                "エラー: DSF/MUXP出力を公開できませんでした: {}".format(error),
+            ),
+        )
         try:
             os.remove(dsf_file_name + ".tmp")
         except OSError:
@@ -4228,10 +4322,11 @@ def _build_tile(tile, persist_config=True):
         UI.exit_message_and_bottom_line()
         return 0
     if UI.cleaning_level > 1:
-        try:
-            os.remove(FNAMES.alt_file(tile))
-        except:
-            pass
+        for alt_path in (FNAMES.alt_file(tile), FNAMES.alt_file(tile) + ".json"):
+            try:
+                os.remove(alt_path)
+            except OSError:
+                pass
         try:
             os.remove(FNAMES.input_node_file(tile))
         except:
@@ -4251,27 +4346,28 @@ def _build_tile(tile, persist_config=True):
             pass
     if UI.cleaning_level > 1 and not tile.grouped and conversion_success:
         remove_unwanted_textures(tile)
-    try:
-        import O4_RAMDisk_Utils
-        flush_result = O4_RAMDisk_Utils.flush_tile_imagery(tile.lat, tile.lon)
-        if flush_result is False:
+    if not getattr(tile, "_parallel_tile_worker", False):
+        try:
+            import O4_RAMDisk_Utils
+            flush_result = O4_RAMDisk_Utils.flush_tile_imagery(tile.lat, tile.lon)
+            if flush_result is False:
+                UI.vprint(
+                    0,
+                    UI.ui_text(
+                        "ERROR: RAM disk imagery flush failed; RAM data was retained.",
+                        "エラー: RAMディスクの画像flushに失敗したため、RAMデータを保持しました。",
+                    ),
+                )
+                return 0
+        except Exception as e:
             UI.vprint(
                 0,
                 UI.ui_text(
-                    "ERROR: RAM disk imagery flush failed; RAM data was retained.",
-                    "エラー: RAMディスクの画像flushに失敗したため、RAMデータを保持しました。",
+                    f"ERROR: RAM disk imagery flush failed: {e}",
+                    f"エラー: RAMディスクの画像flushに失敗しました: {e}",
                 ),
             )
             return 0
-    except Exception as e:
-        UI.vprint(
-            0,
-            UI.ui_text(
-                f"ERROR: RAM disk imagery flush failed: {e}",
-                f"エラー: RAMディスクの画像flushに失敗しました: {e}",
-            ),
-        )
-        return 0
     UI.timings_and_bottom_line(timer)
     UI.logprint(
         "Step 3 for tile lat=", tile.lat, ", lon=", tile.lon, ": normal exit."
@@ -4742,11 +4838,12 @@ def _build_all_transactional(tile, include_overlays=True):
             # previous attempt on the tile.  Only failures recorded during
             # this attempt may affect auto-reduce classification.
             tile.osm_failures = []
-            pipeline_result = (
-                _run_pipeline_once(tile)
-                if retry_stage == "vector data"
-                else _run_pipeline_once(tile, start_stage=retry_stage)
-            )
+            with transaction.active_for(tile):
+                pipeline_result = (
+                    _run_pipeline_once(tile)
+                    if retry_stage == "vector data"
+                    else _run_pipeline_once(tile, start_stage=retry_stage)
+                )
             if pipeline_result == OSM.OSM_DEGRADED:
                 degraded_snapshot = transaction.capture_candidate(
                     "degraded-{}".format(attempt)
@@ -5388,7 +5485,12 @@ def _parallel_tile_stage_uses_gpu(tile, stage_name):
     )
 
 
-def _parallel_tile_worker(payload):
+def _build_batch_dsf(tile, transaction):
+    with transaction.active_for(tile):
+        return build_tile(tile)
+
+
+def _parallel_tile_worker(payload, result_queue):
     import O4_UI_Utils as worker_ui
 
     tile_values = payload.get("tile_values", {})
@@ -5409,7 +5511,11 @@ def _parallel_tile_worker(payload):
     }
     worker_ui.begin_operation(threading.Event(), effective_config)
     try:
-        return _parallel_tile_worker_impl(payload)
+        result_queue.put(_parallel_tile_worker_impl(payload))
+    except Exception as error:
+        result_queue.put(
+            (payload["lat"], payload["lon"], OSM.OSM_FAILED, str(error))
+        )
     finally:
         worker_ui.end_operation()
 
@@ -5462,6 +5568,11 @@ def _parallel_tile_worker_impl(payload):
             payload.get(name)
             for name in ("do_osm", "do_mesh", "do_mask", "do_dsf", "do_ovl")
         ):
+            if not _recover_build_transaction(tile):
+                return lat, lon, OSM.OSM_FAILED, UI.ui_text(
+                    "The previous tile build could not be recovered.",
+                    "前回のタイルビルドを復元できませんでした。",
+                )
             transaction = _BuildTransaction(
                 tile,
                 preserve_inputs=True,
@@ -5477,7 +5588,12 @@ def _parallel_tile_worker_impl(payload):
         if payload.get("do_mask"):
             stages.append(("water masks", MASK.build_masks))
         if payload.get("do_dsf"):
-            stages.append(("imagery/DSF", lambda current_tile: build_tile(current_tile)))
+            stages.append(
+                (
+                    "imagery/DSF",
+                    lambda current_tile: _build_batch_dsf(current_tile, transaction),
+                )
+            )
         if payload.get("do_ovl"):
             stages.append(
                 (
@@ -5579,6 +5695,7 @@ def _build_tile_list_parallel(
     do_ovl,
     do_ptc,
     worker_count,
+    tile_completed=None,
 ):
     """Run explicit multi-tile batches with isolated UI/module state.
 
@@ -5587,6 +5704,8 @@ def _build_tile_list_parallel(
     the streaming CPU pool), and Python's daemon Pool workers are prohibited
     from creating children on macOS spawn.
     """
+    import O4_RAMDisk_Utils
+
     try:
         import O4_Config_Utils as CFG
 
@@ -5628,7 +5747,7 @@ def _build_tile_list_parallel(
             for payload in batch:
                 process = context.Process(
                     target=_parallel_tile_worker,
-                    args=(payload,),
+                    args=(payload, result_queue),
                     name="Ortho4XP-tile-{}".format(
                         FNAMES.short_latlon(payload["lat"], payload["lon"])
                     ),
@@ -5637,20 +5756,7 @@ def _build_tile_list_parallel(
                 processes.append(process)
 
             active = list(processes)
-            while active:
-                if UI.is_cancel_requested():
-                    for process in active:
-                        if process.is_alive():
-                            process.terminate()
-                    for process in active:
-                        process.join(timeout=2)
-                    UI.exit_message_and_bottom_line(
-                        UI.ui_text(
-                            "ERROR: Parallel batch build cancelled.",
-                            "エラー: 並列バッチビルドをキャンセルしました。",
-                        )
-                    )
-                    return 0
+            while active and not UI.is_cancel_requested():
                 try:
                     raw_results.append(result_queue.get(timeout=0.2))
                 except queue.Empty:
@@ -5659,6 +5765,20 @@ def _build_tile_list_parallel(
                     if not process.is_alive():
                         process.join()
                         active.remove(process)
+
+            if UI.is_cancel_requested():
+                for process in active:
+                    if process.is_alive():
+                        process.terminate()
+                for process in active:
+                    process.join(timeout=2)
+                UI.exit_message_and_bottom_line(
+                    UI.ui_text(
+                        "ERROR: Parallel batch build cancelled.",
+                        "エラー: 並列バッチビルドをキャンセルしました。",
+                    )
+                )
+                return OSM.OSM_FAILED
 
             while True:
                 try:
@@ -5715,6 +5835,21 @@ def _build_tile_list_parallel(
                             ),
                         ),
                     )
+                else:
+                    # Every worker in this batch has joined; none can read the cache.
+                    if (
+                        not UI.is_cancel_requested()
+                        and O4_RAMDisk_Utils.flush_tile_imagery(lat, lon) is False
+                    ):
+                        UI.lvprint(
+                            0,
+                            UI.ui_text(
+                                f"WARNING: RAM disk imagery flush failed for tile {FNAMES.short_latlon(lat, lon)}.",
+                                f"警告: タイル {FNAMES.short_latlon(lat, lon)} のRAMディスク画像キャッシュを退避できませんでした。",
+                            ),
+                        )
+                    if tile_completed is not None:
+                        tile_completed(lat, lon)
         finally:
             for process in processes:
                 if process.is_alive():
@@ -5730,6 +5865,43 @@ def _build_tile_list_parallel(
 
 
 ################################################################################
+def _batch_tile_completion_callback():
+    gui = UI.gui
+    window = getattr(gui, "earth_window", None)
+    if window is None:
+        return None
+
+    from tkinter import TclError
+
+    selection_ids = window.dico_tiles_todo.copy()
+
+    def schedule(lat, lon):
+        key = (lat, lon)
+        selection_id = selection_ids.get(key)
+        if selection_id is None:
+            return
+
+        def clear_selection():
+            if UI.gui is not gui or getattr(gui, "earth_window", None) is not window:
+                return
+            try:
+                if (
+                    window.winfo_exists()
+                    and window.dico_tiles_todo.get(key) == selection_id
+                ):
+                    window.canvas.delete(selection_id)
+                    window.dico_tiles_todo.pop(key, None)
+            except TclError:
+                pass
+
+        try:
+            gui.after(0, clear_selection)
+        except (RuntimeError, TclError):
+            pass
+
+    return schedule
+
+
 def build_tile_list(
     tile, list_lat_lon, do_osm, do_mesh, do_mask, do_dsf, do_ovl, do_ptc
 ):
@@ -5771,33 +5943,45 @@ def _build_tile_list_impl(
         return 0
     if not UI.is_cancel_requested() and UI.active_cancel_event is None:
         UI.red_flag = 0
+    tile_completed = _batch_tile_completion_callback()
     requested_parallel_tiles = int(
         getattr(tile, "max_parallel_tiles", max_parallel_tiles) or 1
     )
     if requested_parallel_tiles > 1 and len(list_lat_lon) > 1:
-        worker_count = min(2, requested_parallel_tiles, len(list_lat_lon))
-        UI.vprint(
-            0,
-            "-> Starting isolated parallel tile workers:",
-            worker_count,
-        )
-        return _build_tile_list_parallel(
-            tile,
-            list_lat_lon,
-            do_osm,
-            do_mesh,
-            do_mask,
-            do_dsf,
-            do_ovl,
-            do_ptc,
-            worker_count,
-        )
+        if getattr(tile, "grouped", False):
+            UI.vprint(
+                0,
+                UI.ui_text(
+                    "Grouped tiles share output files and will be built serially.",
+                    "グループ化されたタイルは出力ファイルを共有するため、順次ビルドします。",
+                ),
+            )
+        else:
+            worker_count = min(2, requested_parallel_tiles, len(list_lat_lon))
+            UI.vprint(
+                0,
+                "-> Starting isolated parallel tile workers:",
+                worker_count,
+            )
+            return _build_tile_list_parallel(
+                tile,
+                list_lat_lon,
+                do_osm,
+                do_mesh,
+                do_mask,
+                do_dsf,
+                do_ovl,
+                do_ptc,
+                worker_count,
+                tile_completed=tile_completed,
+            )
     timer = time.time()
     UI.lvprint(
         0, "Batch build launched for a number of", len(list_lat_lon), "tiles."
     )
     batch_failed = False
     batch_degraded = False
+    batch_defaults = deepcopy(_snapshot_tile_config_settings(tile)) if do_ptc else {}
     k = 0
     for (lat, lon) in list_lat_lon:
         k += 1
@@ -5825,6 +6009,8 @@ def _build_tile_list_impl(
         tile.dem = None
         if do_ptc:
             try:
+                for name, value in batch_defaults.items():
+                    setattr(tile, name, deepcopy(value))
                 config_loaded = bool(tile.read_from_config())
             except Exception as error:
                 batch_failed = True
@@ -5905,6 +6091,13 @@ def _build_tile_list_impl(
         batch_transaction = None
         if do_osm or do_mesh or do_mask or do_dsf or do_ovl:
             try:
+                if not _recover_build_transaction(tile):
+                    raise RuntimeError(
+                        UI.ui_text(
+                            "The previous tile build could not be recovered.",
+                            "前回のタイルビルドを復元できませんでした。",
+                        )
+                    )
                 batch_transaction = _BuildTransaction(
                     tile,
                     preserve_inputs=True,
@@ -5937,7 +6130,7 @@ def _build_tile_list_impl(
             stages.append(
                 (
                     "imagery/DSF",
-                    lambda current_tile: build_tile(current_tile),
+                    lambda current_tile: _build_batch_dsf(current_tile, batch_transaction),
                 )
             )
         if do_ovl:
@@ -6050,14 +6243,8 @@ def _build_tile_list_impl(
             finally:
                 tile._allow_degraded_intermediate = False
 
-        if tile_succeeded:
-            try:
-                UI.gui.earth_window.canvas.delete(
-                    UI.gui.earth_window.dico_tiles_todo[(lat, lon)]
-                )
-                UI.gui.earth_window.dico_tiles_todo.pop((lat, lon), None)
-            except Exception:
-                pass
+        if tile_succeeded and tile_completed is not None:
+            tile_completed(lat, lon)
     if batch_failed:
         UI.lvprint(
             0,

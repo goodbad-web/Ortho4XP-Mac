@@ -317,7 +317,10 @@ class TileConversionScheduler:
         with self._results_lock:
             first_error = self._error is None
             if first_error:
-                self._error = error
+                # Retain the diagnostic without keeping worker frames alive.
+                self._error = error.with_traceback(None)
+                self._error.__cause__ = None
+                self._error.__context__ = None
             cleanup_needed = not self._failure_cleanup_done.is_set()
             if cleanup_needed:
                 self._failure_cleanup_done.set()

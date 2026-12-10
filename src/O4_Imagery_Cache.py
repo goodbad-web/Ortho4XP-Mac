@@ -76,34 +76,44 @@ def cache_paths(file_dir, til_x_left, til_y_top, zoomlevel, provider_code):
     ]
 
 
+def _validate_image(source):
+    with Image.open(source) as image:
+        if image.format == "JPEG":
+            image.load()
+        else:
+            image.verify()
+
+
+def _file_identity(file_stat):
+    return (file_stat.st_dev, file_stat.st_ino, file_stat.st_size, file_stat.st_mtime_ns)
+
+
 def image_file_is_ready(path):
     """Validate an image and attempt the existing RAM-disk restoration path."""
     if not path:
         return False
     if not os.path.exists(path):
         O4_RAMDisk_Utils.check_and_restore_cached_image(path)
-    if not os.path.isfile(path):
-        return False
-    try:
-        with Image.open(path) as image:
-            image.verify()
-        return True
-    except Exception:
+    for attempt in range(2):
+        if not os.path.isfile(path):
+            return False
         try:
-            os.remove(path)
+            with open(path, "rb") as source:
+                validated_stat = os.fstat(source.fileno())
+                try:
+                    _validate_image(source)
+                    return True
+                except Exception:
+                    pass
+            if _file_identity(os.stat(path)) == _file_identity(validated_stat):
+                os.remove(path)
         except OSError:
             pass
-        if O4_RAMDisk_Utils.check_and_restore_cached_image(path):
-            try:
-                with Image.open(path) as image:
-                    image.verify()
-                return True
-            except Exception:
-                try:
-                    os.remove(path)
-                except OSError:
-                    pass
-        return False
+        # A concurrent writer may have replaced the failed image, or the
+        # original may still be available in the RAM-disk backup.
+        if attempt == 0 and not O4_RAMDisk_Utils.check_and_restore_cached_image(path):
+            break
+    return False
 
 
 def image_file_is_valid(path):
@@ -111,8 +121,7 @@ def image_file_is_valid(path):
     if not path or not os.path.isfile(path):
         return False
     try:
-        with Image.open(path) as image:
-            image.verify()
+        _validate_image(path)
         return True
     except Exception:
         return False
@@ -219,22 +228,26 @@ def _tile_tokens(selector):
     lon = int(match.group(2))
     if not -90 <= lat <= 90 or not -180 <= lon <= 180:
         raise ValueError(f"tile selector is outside valid coordinates: {selector}")
-    return {
+    return (
         FNAMES.short_latlon(lat, lon),
-        FNAMES.long_latlon(lat, lon).replace(os.sep, "/"),
-    }
+        Path(FNAMES.long_latlon(lat, lon)).parts,
+    )
 
 
 def _matches_filters(path, root, tiles, providers, zoomlevels):
-    relative = path.relative_to(root).as_posix()
+    parts = path.relative_to(root).parts[:-1]
     if tiles:
-        tile_matches = False
-        for selector in tiles:
-            tokens = _tile_tokens(selector)
-            if any(token in relative for token in tokens):
-                tile_matches = True
-                break
-        if not tile_matches:
+        pairs = tuple(zip(parts, parts[1:] + ("",)))
+        # A group directory can itself look like a tile at a 10-degree
+        # boundary. Only the tile beneath it identifies grouped imagery.
+        tile_parts = {
+            part for part, following in pairs
+            if not re.fullmatch(r"[+-]\d{2}[+-]\d{3}", following)
+        }
+        if not any(
+            short in tile_parts or long in pairs
+            for short, long in map(_tile_tokens, tiles)
+        ):
             return False
     stem = path.stem
     if providers:
@@ -243,7 +256,7 @@ def _matches_filters(path, root, tiles, providers, zoomlevels):
             provider = str(provider).strip()
             if re.search(r"_" + re.escape(provider) + r"\d+$", stem) or any(
                 part == provider or part.startswith(provider + "_")
-                for part in Path(relative).parts[:-1]
+                for part in parts
             ):
                 provider_matches = True
                 break
@@ -253,7 +266,7 @@ def _matches_filters(path, root, tiles, providers, zoomlevels):
         zoom_tokens = {str(int(z)) for z in zoomlevels}
         if not any(
             part.rsplit("_", 1)[-1] in zoom_tokens
-            for part in Path(relative).parts[:-1]
+            for part in parts
         ):
             return False
     return True

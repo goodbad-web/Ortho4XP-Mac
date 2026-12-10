@@ -48,7 +48,17 @@ def test_overpass_logs_status_attempt_server_and_success_server(monkeypatch):
         def __init__(self, status_code, content):
             self.status_code = status_code
             self.content = content
+            self.headers = {}
             self.text = content.decode("utf-8", errors="replace")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            pass
+
+        def iter_content(self, chunk_size):
+            yield self.content
 
     responses = iter(
         (
@@ -58,6 +68,12 @@ def test_overpass_logs_status_attempt_server_and_success_server(monkeypatch):
     )
 
     class Session:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            pass
+
         def post(self, *args, **kwargs):
             return next(responses)
 

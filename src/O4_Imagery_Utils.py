@@ -67,6 +67,7 @@ http_timeout = 10
 check_tms_response = False
 max_connect_retries = 10
 max_baddata_retries = 10
+_DDS_CONVERTER_TIMEOUT_S = 300.0
 
 user_agent_generic = (
     "Mozilla/5.0 (X11; Linux x86_64; rv:52.0) Gecko/20100101 Firefox/52.0"
@@ -1365,6 +1366,9 @@ def http_request_to_image(
     r = False
     observed_quality_failures = set()
     while True:
+        if UI.is_cancel_requested():
+            return (0, "Stopped")
+        retry_delay = 0
         try:
             if request_headers:
                 r = http_session.get(
@@ -1398,6 +1402,7 @@ def http_request_to_image(
                 try:
                     small_image = Image.open(io.BytesIO(r.content))
                     if small_image.size == (width, height):
+                        small_image.load()
                         return (1, small_image)
                     observed_quality_failures.add("unexpected_image_dimensions")
                     UI.vprint(
@@ -1434,31 +1439,27 @@ def http_request_to_image(
                 UI.vprint(2, "Server said 'Internal Error'.", status_code)
                 if not check_tms_response:
                     break
-                time.sleep(2)
+                retry_delay = 2
             else:
                 UI.vprint(2, "Unmanaged Server answer:", status_code)
                 UI.vprint(3, url, r.headers)
                 break
-            if UI.is_cancel_requested():
-                return (0, "Stopped")
             tentative_image += 1
+            if tentative_image >= max_baddata_retries:
+                break
         except requests.exceptions.RequestException as e:
             status_code = "Connection failure"
-            UI.vprint(2, "Server could not be connected, retrying in 2 secs")
+            UI.vprint(2, "Server could not be connected")
             UI.vprint(3, e)
-            if not check_tms_response:
-                break
-            # trying a new session ?
-            http_session = requests.Session()
-            time.sleep(2)
-            if UI.is_cancel_requested():
-                return (0, "Stopped")
             tentative_request += 1
-        if (
-            tentative_request == max_connect_retries
-            or tentative_image == max_baddata_retries
-        ):
-            break
+            if not check_tms_response or tentative_request >= max_connect_retries:
+                break
+            http_session = requests.Session()
+            retry_delay = 2
+        if UI.is_cancel_requested():
+            return (0, "Stopped")
+        if retry_delay:
+            time.sleep(retry_delay)
     if quality_state is not None:
         for reason in sorted(observed_quality_failures):
             quality_state.mark(reason)
@@ -2693,7 +2694,16 @@ def create_tile_preview(lat, lon, zoomlevel, provider_code):
     os.makedirs(FNAMES.Preview_dir, exist_ok=True)
     filepreview = FNAMES.preview(lat, lon, zoomlevel, provider_code)
     if not os.path.isfile(filepreview):
-        provider = providers_dict[provider_code]
+        provider = providers_dict.get(provider_code)
+        if provider is None:
+            UI.vprint(
+                0,
+                UI.ui_text(
+                    f"Cannot preview provider {provider_code}. Select a single imagery provider for the map.",
+                    f"プロバイダー {provider_code} はプレビューできません。地図には単一の画像プロバイダーを選択してください。",
+                ),
+            )
+            return 0
         (til_x_min, til_y_min) = GEO.wgs84_to_gtile(lat + 1, lon, zoomlevel)
         (til_x_max, til_y_max) = GEO.wgs84_to_gtile(lat, lon + 1, zoomlevel)
         width = (til_x_max + 1 - til_x_min) * 256
@@ -2718,14 +2728,17 @@ def create_tile_preview(lat, lon, zoomlevel, provider_code):
                 (xmin, ymax, xmax, ymin), "3857", (width, height), provider
             )
         if success:
-            big_image.save(filepreview)
-            return 1
-        else:
+            # Publish atomically so an interrupted save is never reused as a
+            # cached preview. A failed download keeps no partial preview.
+            temporary_preview = filepreview + ".{}.tmp".format(uuid.uuid4().hex)
             try:
-                big_image.save(filepreview)
-            except:
-                pass
-            return 0
+                big_image.save(temporary_preview, format="JPEG")
+                os.replace(temporary_preview, filepreview)
+            finally:
+                if os.path.exists(temporary_preview):
+                    os.remove(temporary_preview)
+            return 1
+        return 0
     return 1
 
 
@@ -3464,6 +3477,30 @@ def run_upscale(input_path, backend, as_helper_cmd, fp8_model_path=None):
     )
     return None, None, failure_reason
 
+
+def _run_dds_converter(command):
+    """Return the converter exit code, or None if conversion was cancelled."""
+    if UI.is_cancel_requested():
+        return None
+    deadline = time.monotonic() + _DDS_CONVERTER_TIMEOUT_S
+    with subprocess.Popen(
+        command, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT
+    ) as process:
+        try:
+            while not UI.is_cancel_requested():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(command, _DDS_CONVERTER_TIMEOUT_S)
+                try:
+                    return process.wait(timeout=min(remaining, 0.2))
+                except subprocess.TimeoutExpired:
+                    continue
+            return None
+        finally:
+            if process.poll() is None:
+                process.kill()
+
+
 def convert_texture(
     tile,
     til_x_left,
@@ -3506,7 +3543,7 @@ def convert_texture(
     UI.vprint(
         2, "   Converting orthophoto(s) to build texture " + out_file_name + "."
     )
-    erase_tmp_png = False
+    temporary_png = None
     erase_tmp_tif = False
     dxt5 = False
     masked_texture = False
@@ -3516,19 +3553,25 @@ def convert_texture(
             getattr(UI, "preserve_batch_inputs", False)
             and not cleanup_preserved_inputs
         )
-        if erase_tmp_png and not preserve_batch_inputs:
+        if private_png and temporary_png and use_upscale:
+            for backend in UPSCALE_BACKENDS[1:]:
+                try:
+                    os.remove(upscale_output_path(temporary_png, backend))
+                except OSError:
+                    pass
+        elif upscaled_file_to_delete and not preserve_batch_inputs:
             try:
-                os.remove(os.path.join(UI.Ortho4XP_dir, "tmp", png_file_name))
-            except:
+                os.remove(upscaled_file_to_delete)
+            except OSError:
+                pass
+        if temporary_png and (not preserve_batch_inputs or private_png):
+            try:
+                os.remove(temporary_png)
+            except OSError:
                 pass
         if erase_tmp_tif and tmp_tif_file_name and not preserve_batch_inputs:
             try:
                 os.remove(tmp_tif_file_name)
-            except:
-                pass
-        if upscaled_file_to_delete and not preserve_batch_inputs:
-            try:
-                os.remove(upscaled_file_to_delete)
             except:
                 pass
         if external_file_to_delete and not preserve_batch_inputs:
@@ -3659,7 +3702,12 @@ def convert_texture(
     )
     if defer_tensorops_batch or (defer_gpu_batch and not use_upscale):
         return 1
-        
+
+    # Deferred workers still publish the names the batch collector expects.
+    private_png = type == "dds" and not defer_gpu_batch
+    if private_png:
+        png_file_name = f"{uuid.uuid4().hex}_{png_file_name}"
+    image_to_save = None
     file_to_convert = (
         prepared_file
         if prepared_file is not None
@@ -3703,9 +3751,7 @@ def convert_texture(
                 except:
                     pass
             dxt5 = True
-        file_to_convert = os.path.join(UI.Ortho4XP_dir, "tmp", png_file_name)
-        erase_tmp_png = True
-        big_image.save(file_to_convert)
+        image_to_save = big_image
         # If one wanted to distribute jpegs instead of dds, uncomment the
         # next line.
         # big_image.convert('RGB').save(os.path.join(tile.build_dir,
@@ -3743,9 +3789,16 @@ def convert_texture(
                 except:
                     pass
             dxt5 = True
-        file_to_convert = os.path.join(UI.Ortho4XP_dir, "tmp", png_file_name)
-        erase_tmp_png = True
-        big_image.save(file_to_convert)
+        image_to_save = big_image
+
+    if image_to_save is not None:
+        temporary_png = os.path.join(UI.Ortho4XP_dir, "tmp", png_file_name)
+        try:
+            image_to_save.save(temporary_png)
+        except Exception:
+            cleanup_conversion_temp_files()
+            raise
+        file_to_convert = temporary_png
 
     if file_to_convert is None:
         UI.vprint(1, f"   ERROR: orthophoto source unavailable for {out_file_name}")
@@ -3861,7 +3914,22 @@ def convert_texture(
                     os.remove(dds_tmp_file_path)
                 except OSError:
                     pass
-                retcode = subprocess.call(conv_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+                retcode = _run_dds_converter(conv_cmd)
+                if retcode is None or UI.is_cancel_requested():
+                    cleanup_conversion_temp_files()
+                    return 0
+            except subprocess.TimeoutExpired:
+                UI.vprint(
+                    1,
+                    UI.ui_text(
+                        f"      DDS conversion timed out after {_DDS_CONVERTER_TIMEOUT_S:g}s: {out_file_path}",
+                        f"      DDS 変換は {_DDS_CONVERTER_TIMEOUT_S:g} 秒でタイムアウトしました: {out_file_path}",
+                    ),
+                )
+                if "--gpu" not in conv_cmd:
+                    cleanup_conversion_temp_files()
+                    return 0
+                retcode = -1
             except Exception as e:
                 UI.vprint(1, f"      Error during DDS conversion execution: {str(e)}")
                 cleanup_conversion_temp_files()

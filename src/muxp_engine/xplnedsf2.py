@@ -778,6 +778,12 @@ class XPLNEDSF:
                 id = 4
             if id == 4 and c[1] > 65535: #avoid errors if definition is too big for command id 4
                 id = 5
+            if id in (24, 27, 30): # Cross-pool triangle, strip, and fan.
+                for i in range(1, len(c), 2):
+                    pool, vertex = c[i:i+2]
+                    check_pool(pool, self.V)
+                    if not 0 <= vertex < len(self.V[pool]):
+                        raise ValueError(f"DSF command references missing vertex {vertex} in pool {pool}")
             ecmd += pack('<B', id) #encode CMD id
             i = 1 #index in value list to be packed
             if id in self._CMDStructure_: 
@@ -794,10 +800,9 @@ class XPLNEDSF:
                     ecmd += pack('<B', vlength) #count packed
                     while i < len(c): #now pack the variable length value list
                         for valtype in self._CMDStructure_[id][2]: #pack fixed length individual value
-                            if valtype=='H' and (c[i]<0 or c[i]>65535):
-                                self._log_.error("Trying to pack value {} at position {} in command id {} as unsignded short. Skipped. DSF will not work!!!".format(c[i], i, id))
-                            else:
-                                ecmd += pack('<' + valtype, c[i])
+                            if valtype == 'H' and not 0 <= c[i] <= 65535:
+                                raise ValueError(f"DSF command {id} value {c[i]} exceeds the unsigned 16-bit range")
+                            ecmd += pack('<' + valtype, c[i])
                             i += 1
             else:
                 if id == 14: # Nested Polygon Aligned
@@ -811,20 +816,26 @@ class XPLNEDSF:
                     self._log_.error("CMD id {} is not supported! Will be skipped!!".format(id))
                     return b''
             return ecmd
-        ### end of inner function to pack single CMDS ###   
+        def check_pool(index, pools):
+            if not 0 <= index <= 65535 or index >= len(pools):
+                raise ValueError(f"DSF command references missing pool {index}")
+
+        def select_pool(index, pools):
+            nonlocal poolIndex
+            check_pool(index, pools)
+            if index != poolIndex:
+                enccmds.extend(encCMD([1, index]))
+                poolIndex = index
+
         for d in self.DefObjects: #for each object definition write according CMDS
             enccmds.extend(encCMD([3, d])) #definition set according to current definition id; function will handle if id > 255
             for c in self.Objects[d]:
-                if c[0] != poolIndex: #Pool-Index is written before CMD; adapt index if it changes
-                    enccmds.extend(encCMD([1, c[0]]))
-                    poolIndex = c[0]
+                select_pool(c[0], self.V)
                 enccmds.extend(encCMD(c[1:])) #now according command to place objects is encoded  #### TO BE TESTED if it works as part of array???????
         for d in self.DefPolygons: #for each polygon definition write according CMDS
             enccmds.extend(encCMD([3, d])) #definition set according to current definition id; function will handle if id > 255
             for c in self.Polygons[d]:
-                if c[0] != poolIndex: #Pool-Index is written before CMD; adapt index if it changes
-                    enccmds.extend(encCMD( [1, c[0]] ))
-                    poolIndex = c[0]
+                select_pool(c[0], self.V)
                 enccmds.extend(encCMD(c[1:])) #now according command to place objects is encoded  #### TO BE TESTED if it works as part of array???????        
         for d in self.Networks:
             if d[0][1] != junctionoffset: ## Order in org X-Plane files is with CMD id 2 at first
@@ -833,9 +844,7 @@ class XPLNEDSF:
             if defIndex != 0:
                 enccmds.extend(encCMD([3, 0])) #Currently there is only one Road-Defintion --> DefIndex set to 0
                 defIndex = 0
-            if d[0][2] != poolIndex:
-                enccmds.extend(encCMD([1, d[0][2]]))
-                poolIndex = d[0][2]
+            select_pool(d[0][2], self.V32)
             if d[0][0] != subroadtype:  ## Order in org X-Plane files is with 6 at last
                 enccmds.extend(encCMD([6, d[0][0]]))
                 subroadtype = d[0][0]
@@ -845,9 +854,8 @@ class XPLNEDSF:
             if defIndex != d.defIndex:
                 enccmds.extend(encCMD([3, d.defIndex])) #definition set according to current definition id; function will handle if id > 255
                 defIndex = d.defIndex
-            if len(d.cmds) and poolIndex != d.cmds[0][1]: #Pool-Index is defined by first command and required to be defined directly before new Patch is defined!
-                enccmds.extend(encCMD([1, d.cmds[0][1]])) #include command for changing poolIndex
-                poolIndex = d.cmds[0][1] #update state variable
+            if d.cmds: # Set the pool before opening the patch.
+                select_pool(d.cmds[0][1], self.V)
             if nearLOD == d.near and farLOD == d.far:
                 if flag_physical == d.flag:
                     enccmds.extend(encCMD([16]))
@@ -860,9 +868,10 @@ class XPLNEDSF:
                 nearLOD = d.near
                 flag_physical = d.flag
             for c in d.cmds[1:]:   ##skip first command as this is pool defintion written above
-                enccmds.extend(encCMD(c))
-                if c[0] == 1: #change of poolIndex can happen within patch commands    
-                    poolIndex = c[1] #therefore also state variable has to be adapted        
+                if c[0] == 1:
+                    select_pool(c[1], self.V)
+                else:
+                    enccmds.extend(encCMD(c))
         self._Atoms_['SDMC'] = enccmds #Commands Atom now set to the now packed CMDS
         self._log_.info("Ended to pack CMDS")
  ########### END of NEW function _packCMDS_() #################               
@@ -909,8 +918,9 @@ class XPLNEDSF:
         self._log_.info("Preparing data to be written to file.")
         self._encodeProps_()
         self._encodeDefs_() 
-        self._scaleV_(16, True) #de-scale again      
-        self._scaleV_(32, True)
+        for bit in (16, 32):
+            if self._scaleV_(bit, True):
+                raise ValueError(f"Invalid DSF {bit}-bit pool scalings")
         self._encodePools_(16)
         self._encodePools_(32)
         self._packAllScalings_()
@@ -1111,11 +1121,8 @@ class XPLNEDSF:
                 known_payloads[atom_id] = list(value) if atom_id in self._MultiAtoms_ else [value]
             known_indices = {atom_id: 0 for atom_id in known_payloads}
 
-            def emit_atom(atom_id, payload):
-                data = pack('<4sI', atom_id.encode('utf-8'), len(payload) + 8) + payload
-                m.update(data)
-                f.write(data)
-                self._updateProgress_(len(data))
+            def atom_bytes(atom_id, payload):
+                return pack('<4sI', atom_id.encode('utf-8'), len(payload) + 8) + payload
 
             def emit_children(parent_id, sequence_index):
                 chunks = []
@@ -1127,24 +1134,34 @@ class XPLNEDSF:
                     atom_id = entry["id"]
                     if entry.get("super"):
                         child_bytes, sequence_index = emit_children(atom_id, sequence_index)
-                        chunks.append(pack('<4sI', atom_id.encode('utf-8'), len(child_bytes) + 8) + child_bytes)
+                        chunks.append(atom_bytes(atom_id, child_bytes))
                     elif entry.get("unknown"):
-                        chunks.append(pack('<4sI', atom_id.encode('utf-8'), len(self._UnknownAtoms_[entry["unknown_index"]]["payload"]) + 8) + self._UnknownAtoms_[entry["unknown_index"]]["payload"])
+                        chunks.append(atom_bytes(atom_id, self._UnknownAtoms_[entry["unknown_index"]]["payload"]))
                     else:
                         values = known_payloads.get(atom_id, [])
                         index = known_indices.get(atom_id, 0)
                         if index < len(values):
                             payload = values[index]
                             known_indices[atom_id] = index + 1
-                            chunks.append(pack('<4sI', atom_id.encode('utf-8'), len(payload) + 8) + payload)
+                            chunks.append(atom_bytes(atom_id, payload))
+                if parent_id == 'DOEG':
+                    # MUXP can allocate pools beyond the original atom sequence.
+                    for atom_id in self._AtomStructure_['DOEG']:
+                        values = known_payloads[atom_id]
+                        chunks.extend(atom_bytes(atom_id, payload)
+                                      for payload in values[known_indices[atom_id]:])
+                        known_indices[atom_id] = len(values)
                 return b''.join(chunks), sequence_index
 
+            body, _ = emit_children(None, 0)
+            for atom_id in self._AtomStructure_['DOEG']:
+                if known_indices[atom_id] != len(known_payloads[atom_id]):
+                    raise ValueError(f"DSF geodata is missing {atom_id} atoms")
             with open(file, "w+b") as f:
                 self._log_.info("Write now DSF in file: {}".format(file))
                 header = pack('<8sI', 'XPLNEDSF'.encode('utf-8'), 1)
                 m.update(header)
                 f.write(header)
-                body, _ = emit_children(None, 0)
                 f.write(body)
                 m.update(body)
                 f.write(m.digest())

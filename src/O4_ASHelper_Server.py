@@ -152,28 +152,24 @@ class ASHelperJSONLServer:
         self._stdout_queue = None
         if process is None:
             return
+        # Reader threads can hold the pipe locks until the helper exits.
         try:
-            if process.stdin is not None:
-                process.stdin.close()
-        except (OSError, ValueError):
-            pass
-        for stream in (process.stdout, process.stderr):
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=1.0)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            self.logger("WARNING: Could not stop ASHelper: {}".format(error))
+            return
+        for stream in (process.stdin, process.stdout, process.stderr):
             try:
                 if stream is not None:
                     stream.close()
             except (OSError, ValueError):
                 pass
-        try:
-            process.wait(timeout=1.0)
-        except subprocess.TimeoutExpired:
-            process.terminate()
-            try:
-                process.wait(timeout=1.0)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=1.0)
-        except (OSError, ValueError):
-            pass
 
     def _handle_crash(self, reason: str) -> ASHelperServerCrashed:
         self._stop_process()

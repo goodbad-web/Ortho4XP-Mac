@@ -1019,32 +1019,53 @@ def _build_dsf(tile, download_queue):
         idx_1 = idx_0 + 1
         idx_2 = idx_0 + 2
 
-        node_icoords[idx_0] = _pool_local_coordinates(x_codes[plist_arr], level)
-        node_icoords[idx_1] = _pool_local_coordinates(y_codes[plist_arr], level)
+        scal_x = scal_y = 2 ** (-level)
+        offset_x = tile.lon + prefix_x * scal_x
+        offset_y = tile.lat + prefix_y * scal_y
+        if level <= 8:  # The legacy bit slices still have 16 bits at this depth.
+            node_icoords[idx_0] = _pool_local_coordinates(x_codes[plist_arr], level)
+            node_icoords[idx_1] = _pool_local_coordinates(y_codes[plist_arr], level)
+        else:
+            # Use the full uint16 range even when the partition code has fewer bits.
+            node_icoords[idx_0] = numpy.rint(
+                numpy.clip((node_coords[idx_0] - offset_x) / scal_x, 0, 1) * 65535
+            )
+            node_icoords[idx_1] = numpy.rint(
+                numpy.clip((node_coords[idx_1] - offset_y) / scal_y, 0, 1) * 65535
+            )
         altitudes = node_coords[idx_2]
-        altmin = floor(altitudes.min())
-        altmax = ceil(altitudes.max())
-        if altmax - altmin < 770:
+        lowest, highest = altitudes.min(), altitudes.max()
+        if not numpy.isfinite(lowest) or not numpy.isfinite(highest):
+            raise ValueError(f"DSF pool {idx_pool} has non-finite elevations")
+        altmin = floor(lowest)
+        elevation_span = ceil(highest) - altmin
+        if elevation_span < 770:
             scale_z = 771  # 65535=771*85
             inv_stp = 85
-        elif altmax - altmin < 1284:
+        elif elevation_span < 1284:
             scale_z = 1285  # 65535=1285*51
             inv_stp = 51
-        elif altmax - altmin < 4368:
+        elif elevation_span < 4368:
             scale_z = 4369  # 65535=4369*15
             inv_stp = 15
         else:
-            scale_z = 13107  # 65535=13107*5
-            inv_stp = 5
-        scal_x = scal_y = 2 ** (-level)
-        node_icoords[idx_2] = numpy.round(
-            (altitudes - altmin) * inv_stp
-        )
+            scale_z = max(13107, elevation_span)
+            inv_stp = 65535 / scale_z
+        try:
+            stored_scale, stored_offset = struct.unpack("<ff", struct.pack("<ff", scale_z, altmin))
+        except (OverflowError, struct.error) as error:
+            raise ValueError(f"DSF pool {idx_pool} has unrepresentable elevation bounds") from error
+        if stored_scale != scale_z or stored_offset != altmin:
+            raise ValueError(f"DSF pool {idx_pool} has unrepresentable elevation bounds")
+        encoded_elevations = numpy.rint((altitudes - altmin) * inv_stp)
+        if not DSF_BUDGET.elevation_codes_fit(encoded_elevations.min(), encoded_elevations.max()):
+            raise ValueError(f"DSF pool {idx_pool} has an elevation outside the 16-bit range")
+        node_icoords[idx_2] = encoded_elevations
         pool_param[idx_pool] = (
             scal_x,
-            tile.lon + prefix_x * scal_x,
+            offset_x,
             scal_y,
-            tile.lat + prefix_y * scal_y,
+            offset_y,
             scale_z,
             altmin,
             2,
@@ -1479,7 +1500,6 @@ def _build_dsf(tile, download_queue):
                 total_cross_pool += 1
                 textured_tris[0]["cross-pool"].extend(tri_p)
     
-    download_queue.put("quit")
     dsf_timings["triangle_processing_ms"] = (
         time.perf_counter() - phase_started
     ) * 1000.0
@@ -1594,200 +1614,191 @@ def _build_dsf(tile, download_queue):
     UI.vprint(
         2, "     Size of GEOD atom : " + str(size_of_geod_atom) + " bytes."
     )
-    f = open(dsf_file_name + ".tmp", "wb")
-    f.write(b"XPLNEDSF")
-    f.write(struct.pack("<I", 1))
+    with open(dsf_file_name + ".tmp", "wb") as f:
+        f.write(b"XPLNEDSF")
+        f.write(struct.pack("<I", 1))
 
-    # Head super-atom
-    f.write(b"DAEH")
-    f.write(struct.pack("<I", size_of_head_atom))
-    f.write(b"PORP")
-    f.write(struct.pack("<I", size_of_prop_atom))
-    f.write(bPROP)
+        # Head super-atom
+        f.write(b"DAEH")
+        f.write(struct.pack("<I", size_of_head_atom))
+        f.write(b"PORP")
+        f.write(struct.pack("<I", size_of_prop_atom))
+        f.write(bPROP)
 
-    # Definitions super-atom
-    f.write(b"NFED")
-    f.write(struct.pack("<I", size_of_defn_atom))
-    f.write(b"TRET")
-    f.write(struct.pack("<I", 8 + len(bTERT)))
-    f.write(bTERT)
-    f.write(b"TJBO")
-    f.write(struct.pack("<I", 8 + len(bOBJT)))
-    f.write(bOBJT)
-    f.write(b"YLOP")
-    f.write(struct.pack("<I", 8 + len(bPOLY)))
-    f.write(bPOLY)
-    f.write(b"WTEN")
-    f.write(struct.pack("<I", 8 + len(bNETW)))
-    f.write(bNETW)
-    f.write(b"NMED")
-    f.write(struct.pack("<I", 8 + len(bDEMN)))
-    f.write(bDEMN)
+        # Definitions super-atom
+        f.write(b"NFED")
+        f.write(struct.pack("<I", size_of_defn_atom))
+        f.write(b"TRET")
+        f.write(struct.pack("<I", 8 + len(bTERT)))
+        f.write(bTERT)
+        f.write(b"TJBO")
+        f.write(struct.pack("<I", 8 + len(bOBJT)))
+        f.write(bOBJT)
+        f.write(b"YLOP")
+        f.write(struct.pack("<I", 8 + len(bPOLY)))
+        f.write(bPOLY)
+        f.write(b"WTEN")
+        f.write(struct.pack("<I", 8 + len(bNETW)))
+        f.write(bNETW)
+        f.write(b"NMED")
+        f.write(struct.pack("<I", 8 + len(bDEMN)))
+        f.write(bDEMN)
 
-    # Geodata super-atom
-    f.write(b"DOEG")
-    f.write(struct.pack("<I", size_of_geod_atom))
-    f.write(bGEOD)
-    for k in range(dsf_pool_nbr):
-        if dsf_pool_length[k] == 0:
-            continue
-        f.write(b"LOOP")
-        f.write(
-            struct.pack(
-                "<I",
-                13
-                + dsf_pool_plane[k]
-                + 2 * dsf_pool_plane[k] * dsf_pool_length[k],
+        # Geodata super-atom
+        f.write(b"DOEG")
+        f.write(struct.pack("<I", size_of_geod_atom))
+        f.write(bGEOD)
+        for k in range(dsf_pool_nbr):
+            if dsf_pool_length[k] == 0:
+                continue
+            f.write(b"LOOP")
+            f.write(
+                struct.pack(
+                    "<I",
+                    13
+                    + dsf_pool_plane[k]
+                    + 2 * dsf_pool_plane[k] * dsf_pool_length[k],
+                )
             )
+            f.write(struct.pack("<I", dsf_pool_length[k]))
+            f.write(struct.pack("<B", dsf_pool_plane[k]))
+            for l in range(dsf_pool_plane[k]):
+                f.write(b"\x00")
+                f.write(dsf_pools[k][l :: dsf_pool_plane[k]].tobytes())
+        for k in range(dsf_pool_nbr):
+            if dsf_pool_length[k] == 0:
+                continue
+            f.write(b"LACS")
+            f.write(struct.pack("<I", 8 + 8 * dsf_pool_plane[k]))
+            for l in range(2 * dsf_pool_plane[k]):
+                f.write(struct.pack("<f", pool_param[k % pool_nbr][l]))
+
+        UI.progress_bar(1, 95)
+        if UI.is_cancel_requested():
+            UI.vprint(1, "DSF construction interrupted.")
+            return 0
+
+        # Since we possibly skipped some pools, and since we possibly
+        # get pools from elsewhere, we rebuild a dico
+        # which tells the pool position in the dsf of a pool prior
+        # to the stripping :
+
+        dico_new_dsf_pool = {}
+        new_idx_dsfpool = nbr_dsfpools_yet_in
+        for k in range(dsf_pool_nbr):
+            if dsf_pool_length[k] != 0:
+                dico_new_dsf_pool[k] = new_idx_dsfpool
+                new_idx_dsfpool += 1
+        pool_lookup = dico_new_dsf_pool.__getitem__
+
+        # Commands atom
+        # we first compute its size :
+        size_of_cmds_atom = 8 + len(bCMDS)
+        for terrain_idx in sorted(textured_tris, key=DSF_BUDGET.stable_id_key):
+            if len(textured_tris[terrain_idx]) == 0:
+                continue
+            size_of_cmds_atom += 3
+            for idx_dsfpool in sorted(
+                textured_tris[terrain_idx], key=DSF_BUDGET.stable_id_key
+            ):
+                if idx_dsfpool != "cross-pool":
+                    size_of_cmds_atom += 13 + 2 * (
+                        len(textured_tris[terrain_idx][idx_dsfpool])
+                        + ceil(len(textured_tris[terrain_idx][idx_dsfpool]) / 255)
+                    )
+                else:
+                    size_of_cmds_atom += 13 + 2 * (
+                        len(textured_tris[terrain_idx][idx_dsfpool])
+                        + ceil(len(textured_tris[terrain_idx][idx_dsfpool]) / 510)
+                    )
+        UI.vprint(
+            2, "     Size of CMDS atom : " + str(size_of_cmds_atom) + " bytes."
         )
-        f.write(struct.pack("<I", dsf_pool_length[k]))
-        f.write(struct.pack("<B", dsf_pool_plane[k]))
-        for l in range(dsf_pool_plane[k]):
-            f.write(b"\x00")
-            f.write(dsf_pools[k][l :: dsf_pool_plane[k]].tobytes())
-    for k in range(dsf_pool_nbr):
-        if dsf_pool_length[k] == 0:
-            continue
-        f.write(b"LACS")
-        f.write(struct.pack("<I", 8 + 8 * dsf_pool_plane[k]))
-        for l in range(2 * dsf_pool_plane[k]):
-            f.write(struct.pack("<f", pool_param[k % pool_nbr][l]))
+        f.write(b"SDMC")  # CMDS header
+        f.write(struct.pack("<I", size_of_cmds_atom))  # CMDS length
+        f.write(bCMDS)
+        for terrain_idx in sorted(textured_tris, key=DSF_BUDGET.stable_id_key):
+            if len(textured_tris[terrain_idx]) == 0:
+                continue
+            # print("terrain_idx = "+str(terrain_idx))
+            f.write(struct.pack("<B", 4))  # SET DEFINITION 16
+            f.write(struct.pack("<H", terrain_idx))  # TERRAIN INDEX
+            flag = (
+                1 if terrain_idx not in overlay_terrains else 2
+            )  # physical or overlay
+            lod = -1 if flag == 1 else tile.overlay_lod
+            for idx_dsfpool in sorted(
+                textured_tris[terrain_idx], key=DSF_BUDGET.stable_id_key
+            ):
+                if idx_dsfpool != "cross-pool":
+                    f.write(struct.pack("<B", 1))  # POOL SELECT
+                    f.write(
+                        struct.pack("<H", dico_new_dsf_pool[idx_dsfpool])
+                    )  # POOL INDEX
 
-    UI.progress_bar(1, 95)
-    if UI.is_cancel_requested():
-        UI.vprint(1, "DSF construction interrupted.")
-        f.close()
-        return 0
+                    f.write(struct.pack("<B", 18))  # TERRAIN PATCH FLAGS AND LOD
+                    f.write(struct.pack("<B", flag))  # FLAG
+                    f.write(struct.pack("<f", 0))  # NEAR LOD
+                    f.write(struct.pack("<f", lod))  # FAR LOD
 
-    # Since we possibly skipped some pools, and since we possibly
-    # get pools from elsewhere, we rebuild a dico
-    # which tells the pool position in the dsf of a pool prior
-    # to the stripping :
+                    blocks = len(textured_tris[terrain_idx][idx_dsfpool]) // 255
+                    data_array = textured_tris[terrain_idx][idx_dsfpool]
+                    for j in range(blocks):
+                        f.write(struct.pack("<BB", 23, 255))
+                        f.write(data_array[255 * j : 255 * (j + 1)].tobytes())
+                    remaining_tri_p = len(data_array) % 255
+                    if remaining_tri_p != 0:
+                        f.write(struct.pack("<BB", 23, remaining_tri_p))
+                        f.write(data_array[255 * blocks : ].tobytes())
+                else:  # idx_dsfpool == 'cross-pool'
+                    pool_idx_init = textured_tris[terrain_idx][idx_dsfpool][0]
+                    f.write(struct.pack("<B", 1))  # POOL SELECT
+                    f.write(
+                        struct.pack("<H", dico_new_dsf_pool[pool_idx_init])
+                    )  # POOL INDEX
+                    f.write(struct.pack("<B", 18))  # TERRAIN PATCH FLAGS AND LOD
+                    f.write(struct.pack("<B", flag))  # FLAG
+                    f.write(struct.pack("<f", 0))  # NEAR LOD
+                    f.write(struct.pack("<f", lod))  # FAR LOD
 
-    dico_new_dsf_pool = {}
-    new_idx_dsfpool = nbr_dsfpools_yet_in
-    for k in range(dsf_pool_nbr):
-        if dsf_pool_length[k] != 0:
-            dico_new_dsf_pool[k] = new_idx_dsfpool
-            new_idx_dsfpool += 1
-    pool_lookup = dico_new_dsf_pool.__getitem__
+                    blocks = len(textured_tris[terrain_idx][idx_dsfpool]) // 510
+                    data_array = textured_tris[terrain_idx][idx_dsfpool]
+                    for j in range(blocks):
+                        f.write(struct.pack("<BB", 24, 255))  # PATCH TRIANGLE CROSS-POOL + COUNT
+                        chunk = data_array[510 * j : 510 * (j + 1)]
+                        remapped = array.array("H", chunk)
+                        remapped[0::2] = array.array(
+                            "H",
+                            (pool_lookup(pool_idx) for pool_idx in chunk[0::2]),
+                        )
+                        f.write(remapped.tobytes())
+                    remaining_tri_p = (len(data_array) % 510) // 2
+                    if remaining_tri_p != 0:
+                        f.write(struct.pack("<BB", 24, remaining_tri_p))  # PATCH TRIANGLE CROSS-POOL + COUNT
+                        chunk = data_array[510 * blocks : ]
+                        remapped = array.array("H", chunk)
+                        remapped[0::2] = array.array(
+                            "H",
+                            (pool_lookup(pool_idx) for pool_idx in chunk[0::2]),
+                        )
+                        f.write(remapped.tobytes())
 
-    # Commands atom
-    # we first compute its size :
-    size_of_cmds_atom = 8 + len(bCMDS)
-    for terrain_idx in sorted(textured_tris, key=DSF_BUDGET.stable_id_key):
-        if len(textured_tris[terrain_idx]) == 0:
-            continue
-        size_of_cmds_atom += 3
-        for idx_dsfpool in sorted(
-            textured_tris[terrain_idx], key=DSF_BUDGET.stable_id_key
-        ):
-            if idx_dsfpool != "cross-pool":
-                size_of_cmds_atom += 13 + 2 * (
-                    len(textured_tris[terrain_idx][idx_dsfpool])
-                    + ceil(len(textured_tris[terrain_idx][idx_dsfpool]) / 255)
-                )
-            else:
-                size_of_cmds_atom += 13 + 2 * (
-                    len(textured_tris[terrain_idx][idx_dsfpool])
-                    + ceil(len(textured_tris[terrain_idx][idx_dsfpool]) / 510)
-                )
-    UI.vprint(
-        2, "     Size of CMDS atom : " + str(size_of_cmds_atom) + " bytes."
-    )
-    f.write(b"SDMC")  # CMDS header
-    f.write(struct.pack("<I", size_of_cmds_atom))  # CMDS length
-    f.write(bCMDS)
-    for terrain_idx in sorted(textured_tris, key=DSF_BUDGET.stable_id_key):
-        if len(textured_tris[terrain_idx]) == 0:
-            continue
-        # print("terrain_idx = "+str(terrain_idx))
-        f.write(struct.pack("<B", 4))  # SET DEFINITION 16
-        f.write(struct.pack("<H", terrain_idx))  # TERRAIN INDEX
-        flag = (
-            1 if terrain_idx not in overlay_terrains else 2
-        )  # physical or overlay
-        lod = -1 if flag == 1 else tile.overlay_lod
-        for idx_dsfpool in sorted(
-            textured_tris[terrain_idx], key=DSF_BUDGET.stable_id_key
-        ):
-            if idx_dsfpool != "cross-pool":
-                f.write(struct.pack("<B", 1))  # POOL SELECT
-                f.write(
-                    struct.pack("<H", dico_new_dsf_pool[idx_dsfpool])
-                )  # POOL INDEX
+        # DEMS atom
+        if bDEMS != b"":
+            f.write(b"SMED")
+            f.write(struct.pack("<I", 8 + len(bDEMS)))
+            f.write(bDEMS)
 
-                f.write(struct.pack("<B", 18))  # TERRAIN PATCH FLAGS AND LOD
-                f.write(struct.pack("<B", flag))  # FLAG
-                f.write(struct.pack("<f", 0))  # NEAR LOD
-                f.write(struct.pack("<f", lod))  # FAR LOD
+        UI.progress_bar(1, 98)
+        if UI.is_cancel_requested():
+            UI.vprint(1, "DSF construction interrupted.")
+            return 0
 
-                blocks = len(textured_tris[terrain_idx][idx_dsfpool]) // 255
-                data_array = textured_tris[terrain_idx][idx_dsfpool]
-                for j in range(blocks):
-                    f.write(struct.pack("<BB", 23, 255))
-                    f.write(data_array[255 * j : 255 * (j + 1)].tobytes())
-                remaining_tri_p = len(data_array) % 255
-                if remaining_tri_p != 0:
-                    f.write(struct.pack("<BB", 23, remaining_tri_p))
-                    f.write(data_array[255 * blocks : ].tobytes())
-            else:  # idx_dsfpool == 'cross-pool'
-                pool_idx_init = textured_tris[terrain_idx][idx_dsfpool][0]
-                f.write(struct.pack("<B", 1))  # POOL SELECT
-                f.write(
-                    struct.pack("<H", dico_new_dsf_pool[pool_idx_init])
-                )  # POOL INDEX
-                f.write(struct.pack("<B", 18))  # TERRAIN PATCH FLAGS AND LOD
-                f.write(struct.pack("<B", flag))  # FLAG
-                f.write(struct.pack("<f", 0))  # NEAR LOD
-                f.write(struct.pack("<f", lod))  # FAR LOD
+    with open(dsf_file_name + ".tmp", "rb") as f:
+        md5sum = hashlib.md5(f.read()).digest()
+    with open(dsf_file_name + ".tmp", "ab") as f:
+        f.write(md5sum)
 
-                blocks = len(textured_tris[terrain_idx][idx_dsfpool]) // 510
-                data_array = textured_tris[terrain_idx][idx_dsfpool]
-                for j in range(blocks):
-                    f.write(struct.pack("<BB", 24, 255))  # PATCH TRIANGLE CROSS-POOL + COUNT
-                    chunk = data_array[510 * j : 510 * (j + 1)]
-                    remapped = array.array("H", chunk)
-                    remapped[0::2] = array.array(
-                        "H",
-                        (pool_lookup(pool_idx) for pool_idx in chunk[0::2]),
-                    )
-                    f.write(remapped.tobytes())
-                remaining_tri_p = (len(data_array) % 510) // 2
-                if remaining_tri_p != 0:
-                    f.write(struct.pack("<BB", 24, remaining_tri_p))  # PATCH TRIANGLE CROSS-POOL + COUNT
-                    chunk = data_array[510 * blocks : ]
-                    remapped = array.array("H", chunk)
-                    remapped[0::2] = array.array(
-                        "H",
-                        (pool_lookup(pool_idx) for pool_idx in chunk[0::2]),
-                    )
-                    f.write(remapped.tobytes())
-
-    # DEMS atom
-    if bDEMS != b"":
-        f.write(b"SMED")
-        f.write(struct.pack("<I", 8 + len(bDEMS)))
-        f.write(bDEMS)
-
-    UI.progress_bar(1, 98)
-    if UI.is_cancel_requested():
-        UI.vprint(1, "DSF construction interrupted.")
-        f.close()
-        return 0
-
-    f.close()
-
-    f = open(dsf_file_name + ".tmp", "rb")
-    data = f.read()
-    m = hashlib.md5()
-    m.update(data)
-    md5sum = m.digest()
-    f.close()
-    f = open(dsf_file_name + ".tmp", "ab")
-    f.write(md5sum)
-    f.close()
-    
     UI.progress_bar(1, 100)
     
     size_of_dsf = (

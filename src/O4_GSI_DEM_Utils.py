@@ -17,7 +17,7 @@ import re
 import shutil
 import tempfile
 import zipfile
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
@@ -27,16 +27,18 @@ import xml.etree.ElementTree as ET
 
 import numpy as np
 
+_GDAL_IMPORT_ERROR = None
 try:
     from osgeo import gdal, osr
 
     HAS_GDAL = True
     gdal.UseExceptions()
     osr.UseExceptions()
-except Exception:  # pragma: no cover - exercised on installations without GDAL
+except Exception as exc:  # pragma: no cover - exercised without GDAL
     gdal = None
     osr = None
     HAS_GDAL = False
+    _GDAL_IMPORT_ERROR = exc
 
 
 PRODUCTS = ("DEM1A", "DEM5A", "DEM5B", "DEM5C", "DEM10A", "DEM10B")
@@ -394,7 +396,11 @@ def _parse_values(metadata: dict, validate: bool = False) -> np.ndarray:
 
 def _require_gdal() -> None:
     if not HAS_GDAL:
-        raise GSIError("GDAL/OSR is required for GSI raster conversion")
+        detail = f" ({_GDAL_IMPORT_ERROR})" if _GDAL_IMPORT_ERROR else ""
+        raise GSIError(
+            f"GDAL/OSR is required for GSI raster conversion{detail}. "
+            "Install GDAL and matching Python bindings."
+        ) from _GDAL_IMPORT_ERROR
 
 
 def _spatial_reference(value: str):
@@ -555,7 +561,7 @@ def _iter_archives(root: Path, include_quarantine: bool = False) -> list[Path]:
     return result
 
 
-def _atomic_json_write(path: Path, payload: dict) -> None:
+def _atomic_json_write(path: Path, payload: dict, cancel_event=None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(
         prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
@@ -566,6 +572,7 @@ def _atomic_json_write(path: Path, payload: dict) -> None:
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
+        _check_cancel(cancel_event)
         os.replace(temp_name, path)
     finally:
         try:
@@ -649,29 +656,68 @@ def _catalog_entry_reusable(previous: Optional[dict], stat_result) -> bool:
     return stat_result.st_mtime_ns <= checked_ns
 
 
+def _archive_stat_stamp(stat_result) -> tuple:
+    return (
+        stat_result.st_dev, stat_result.st_ino, stat_result.st_size,
+        stat_result.st_mtime_ns, stat_result.st_ctime_ns,
+    )
+
+
 def _scan_archive_worker(path_string: str) -> dict:
     """Hash and validate one archive in an isolated process."""
     path = Path(path_string)
-    stat_result = path.stat()
+    stamp = None
     digest = None
     try:
+        stamp = _archive_stat_stamp(path.stat())
         digest = _sha256(path)
+        if stamp != _archive_stat_stamp(path.stat()):
+            raise GSIError("Archive changed during hashing; rescan required")
         metadata = _archive_metadata(path)
+        if stamp != _archive_stat_stamp(path.stat()):
+            raise GSIError("Archive changed during validation; rescan required")
         return {
             "ok": True,
             "digest": digest,
             "metadata": metadata,
-            "size": stat_result.st_size,
-            "mtime_ns": stat_result.st_mtime_ns,
+            "stamp": stamp,
         }
     except Exception as exc:
+        try:
+            unchanged = stamp == _archive_stat_stamp(path.stat())
+        except OSError:
+            unchanged = False
         return {
             "ok": False,
-            "digest": digest,
+            "digest": digest if unchanged else None,
             "error": str(exc),
-            "size": stat_result.st_size,
-            "mtime_ns": stat_result.st_mtime_ns,
+            "stamp": stamp if unchanged else None,
         }
+
+
+def _completed_futures(futures, cancel_event):
+    pending = set(futures)
+    while pending:
+        _check_cancel(cancel_event)
+        done, pending = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
+        for future in done:
+            _check_cancel(cancel_event)
+            yield future
+
+
+def _cancel_process_pool(executor, futures):
+    for future in futures:
+        future.cancel()
+    if executor is None:
+        return
+    if hasattr(executor, "terminate_workers"):
+        executor.terminate_workers()
+    else:
+        # Python versions before 3.14 expose no public worker termination API.
+        workers = tuple(executor._processes.values())
+        for worker in workers:
+            worker.terminate()
+        executor.shutdown(wait=True, cancel_futures=True)
 
 
 def _scan_archive_records(
@@ -719,18 +765,14 @@ def _scan_archive_records(
             executor.submit(_scan_archive_worker, str(path)): path
             for path, _stat_result in pending
         }
-        for future in as_completed(futures):
-            _check_cancel(cancel_event)
+        for future in _completed_futures(futures, cancel_event):
             path = futures[future]
             store_record(path, future.result())
         executor.shutdown(wait=True)
         executor = None
         return records
     except GSICancelled:
-        for future in futures:
-            future.cancel()
-        if executor is not None:
-            executor.shutdown(wait=False, cancel_futures=True)
+        _cancel_process_pool(executor, futures)
         raise
     except (BrokenProcessPool, OSError, RuntimeError, ValueError):
         if executor is not None:
@@ -829,11 +871,13 @@ def scan_gsi_input(
     invalid = 0
     cached_entries: dict[str, dict] = {}
     pending: list[tuple[Path, object]] = []
+    initial_stats = {}
 
     for index, path in enumerate(paths, 1):
         _check_cancel(cancel_event)
         stat_result = path.stat()
         relative = str(path.relative_to(input_dir))
+        initial_stats[relative] = stat_result
         previous = previous_entries.get(relative)
         if incremental and _catalog_entry_reusable(previous, stat_result):
             entry = dict(previous)
@@ -856,12 +900,20 @@ def scan_gsi_input(
 
     for index, path in enumerate(paths, 1):
         _check_cancel(cancel_event)
-        stat_result = path.stat()
-        digest = None
         relative = str(path.relative_to(input_dir))
+        try:
+            stat_result = path.stat()
+            stamp = _archive_stat_stamp(stat_result)
+        except FileNotFoundError:
+            stat_result = initial_stats[relative]
+            stamp = None
+        digest = None
         previous = previous_entries.get(relative)
         changed = False
-        if relative in cached_entries:
+        if (
+            relative in cached_entries
+            and stamp == _archive_stat_stamp(initial_stats[relative])
+        ):
             entry = cached_entries[relative]
             digest = entry.get("sha256")
             if entry.get("status") == "invalid":
@@ -877,7 +929,10 @@ def scan_gsi_input(
             entries.append(entry)
             continue
         try:
-            record = archive_records[str(path)]
+            record = archive_records.get(str(path), {})
+            if stamp is None or stamp != record.get("stamp"):
+                changed = True
+                raise GSIError("Archive changed during scan; rescan required")
             digest = record.get("digest")
             changed = bool(
                 previous
@@ -939,6 +994,11 @@ def scan_gsi_input(
                 "checked_at": datetime.now().astimezone().isoformat(timespec="seconds"),
             }
             _apply_catalog_integrity(entry, previous, digest, entry["size"])
+            if previous and changed and digest is None:
+                expected = previous.get("expected_sha256") or previous.get("sha256")
+                if expected:
+                    entry["expected_sha256"] = expected
+                    entry["expected_size"] = previous.get("expected_size", previous["size"])
         entries.append(entry)
 
     current_paths = {entry["path"] for entry in entries}
@@ -1315,9 +1375,18 @@ def _bbox_label(bbox: tuple[float, float, float, float]) -> str:
 def _overlaps(
     first: tuple[float, float, float, float],
     second: tuple[float, float, float, float],
+    include_touching: bool = False,
 ) -> bool:
     south_a, west_a, north_a, east_a = first
     south_b, west_b, north_b, east_b = second
+    if include_touching:
+        epsilon = 1e-10  # Allow CRS rounding at shared HGT samples.
+        return (
+            north_a >= south_b - epsilon
+            and south_a <= north_b + epsilon
+            and east_a >= west_b - epsilon
+            and west_a <= east_b + epsilon
+        )
     return not (
         north_a <= south_b
         or south_a >= north_b
@@ -1326,7 +1395,7 @@ def _overlaps(
     )
 
 
-def _record_may_contain(entry: dict, region: GSIRegion) -> bool:
+def _record_may_contain(entry: dict, region: GSIRegion, point_grid=False) -> bool:
     if region.mesh_code:
         requested = region.mesh_code
         for value in entry.get("mesh_codes", []):
@@ -1343,7 +1412,7 @@ def _record_may_contain(entry: dict, region: GSIRegion) -> bool:
         if mesh_bounds is None:
             # An unknown catalog code must not cause valid input to be omitted.
             return True
-        if _overlaps(mesh_bounds, region.bounds):
+        if _overlaps(mesh_bounds, region.bounds, include_touching=point_grid):
             return True
     return False
 
@@ -1544,6 +1613,7 @@ def _archive_blocks(
     metadata_cache: Optional[dict[str, tuple[tuple[str, dict], ...]]] = None,
     payload_cache_root: Optional[Path] = None,
     archive_digest: Optional[str] = None,
+    point_grid: bool = False,
 ) -> list[GSIBlock]:
     return _archive_blocks_fast(
         path,
@@ -1553,6 +1623,7 @@ def _archive_blocks(
         metadata_cache=metadata_cache,
         payload_cache_root=payload_cache_root,
         archive_digest=archive_digest,
+        point_grid=point_grid,
     )
 
 
@@ -1564,6 +1635,7 @@ def _archive_blocks_fast(
     metadata_cache: Optional[dict[str, tuple[tuple[str, dict], ...]]] = None,
     payload_cache_root: Optional[Path] = None,
     archive_digest: Optional[str] = None,
+    point_grid: bool = False,
 ) -> list[GSIBlock]:
     blocks: list[GSIBlock] = []
     cache_key = str(Path(path).resolve())
@@ -1602,7 +1674,7 @@ def _archive_blocks_fast(
                     "metadata": summary,
                 }
                 source_bounds = _metadata_bounds_in_wgs84(summary, source_crs)
-                if _overlaps(source_bounds, region.bounds):
+                if _overlaps(source_bounds, region.bounds, include_touching=point_grid):
                     values = _parse_values(metadata, validate=True)
                     if payload_cache_root and archive_digest:
                         payload_name = f"values/{_cache_member_payload_name(xml_name)}"
@@ -1615,7 +1687,7 @@ def _archive_blocks_fast(
                     block = _archive_block_from_values(
                         path, xml_name, summary, values, source_crs
                     )
-                    if _overlaps(block.bounds, region.bounds):
+                    if _overlaps(block.bounds, region.bounds, include_touching=point_grid):
                         blocks.append(block)
                 cache_records[xml_name] = record
             indexed_members = tuple(indexed)
@@ -1630,7 +1702,7 @@ def _archive_blocks_fast(
         for xml_name, summary in indexed_members:
             _check_cancel(cancel_event)
             source_bounds = _metadata_bounds_in_wgs84(summary, source_crs)
-            if not _overlaps(source_bounds, region.bounds):
+            if not _overlaps(source_bounds, region.bounds, include_touching=point_grid):
                 continue
             record = cache_members.get(xml_name) if cache_members else None
             values = _load_cached_values(
@@ -1659,7 +1731,7 @@ def _archive_blocks_fast(
             block = _archive_block_from_values(
                 path, xml_name, summary, values, source_crs
             )
-            if _overlaps(block.bounds, region.bounds):
+            if _overlaps(block.bounds, region.bounds, include_touching=point_grid):
                 blocks.append(block)
     return blocks
 
@@ -1670,6 +1742,7 @@ def _archive_blocks_worker(
     source_crs: Optional[str],
     payload_cache_root: Optional[str],
     archive_digest: Optional[str],
+    point_grid: bool,
 ) -> list[GSIBlock]:
     return _archive_blocks_fast(
         Path(path),
@@ -1677,14 +1750,15 @@ def _archive_blocks_worker(
         source_crs,
         payload_cache_root=Path(payload_cache_root) if payload_cache_root else None,
         archive_digest=archive_digest,
+        point_grid=point_grid,
     )
 
 
-def _candidate_entries(scan: GSIScanResult, region: GSIRegion) -> list[dict]:
+def _candidate_entries(scan: GSIScanResult, region: GSIRegion, point_grid=False) -> list[dict]:
     return [
         entry
         for entry in scan.entries
-        if entry.get("status") == "ready" and _record_may_contain(entry, region)
+        if entry.get("status") == "ready" and _record_may_contain(entry, region, point_grid)
     ]
 
 
@@ -1901,14 +1975,23 @@ def _insert_block(
     if point_grid:
         target_lons = region.west + cols.astype(np.float64) * resolution_deg
         target_lats = region.north - rows.astype(np.float64) * resolution_deg
+        if cols[-1] == width - 1:
+            target_lons[-1] = region.east
+        if rows[-1] == height - 1:
+            target_lats[-1] = region.south
     else:
         target_lons = region.west + (cols.astype(np.float64) + 0.5) * resolution_deg
         target_lats = region.north - (rows.astype(np.float64) + 0.5) * resolution_deg
 
     x_float = (target_lons - source_west) / dlon - 0.5
     y_float = (source_north - target_lats) / dlat - 0.5
-    valid_x = (x_float >= -0.5) & (x_float <= src_width - 0.5)
-    valid_y = (y_float >= -0.5) & (y_float <= src_height - 0.5)
+    if point_grid:
+        epsilon = 1e-10
+        valid_x = (target_lons >= source_west - epsilon) & (target_lons <= source_east + epsilon)
+        valid_y = (target_lats >= source_south - epsilon) & (target_lats <= source_north + epsilon)
+    else:
+        valid_x = (x_float >= -0.5) & (x_float <= src_width - 0.5)
+        valid_y = (y_float >= -0.5) & (y_float <= src_height - 0.5)
     x_index = np.clip(np.rint(x_float).astype(np.int32), 0, src_width - 1)
     y_index = np.clip(np.rint(y_float).astype(np.int32), 0, src_height - 1)
     sampled = block.values[np.ix_(y_index, x_index)]
@@ -1922,8 +2005,10 @@ def _insert_block(
 
 
 def _grid_for_region(
-    region: GSIRegion, arcsec: float, point_grid: bool = False
+    region: GSIRegion, arcsec: float, point_grid: bool = False, source_bytes: int = 0
 ) -> tuple[np.ndarray, float]:
+    from O4_DEM_Utils import DEM_MEMORY_FRACTION, _physical_memory_bytes
+
     resolution_deg = arcsec / 3600.0
     if point_grid:
         width = int(round((region.east - region.west) / resolution_deg)) + 1
@@ -1931,6 +2016,17 @@ def _grid_for_region(
     else:
         width = max(1, int(round((region.east - region.west) / resolution_deg)))
         height = max(1, int(round((region.north - region.south) / resolution_deg)))
+    # Include the target, placement/encoding temporaries and retained source grids.
+    estimated = width * height * 18 + source_bytes
+    physical = _physical_memory_bytes()
+    limit = int(physical * DEM_MEMORY_FRACTION)
+    if physical and estimated > limit:
+        raise GSIError(
+            f"GSI DEM generation exceeds the memory budget for {region.label} "
+            f"({width} x {height}, estimated {estimated / 1024**3:.1f} GiB, "
+            f"limit {limit / 1024**3:.1f} GiB). "
+            "Reduce the bbox, split the build, or select 5m/10m resolution."
+        )
     return np.full((height, width), np.nan, dtype=np.float32), resolution_deg
 
 
@@ -2114,6 +2210,7 @@ def write_hgt(
 
 
 def _raster_contract(path: Path) -> dict:
+    _require_gdal()
     dataset = gdal.Open(str(path), gdal.GA_ReadOnly)
     if dataset is None:
         raise GSIError(f"Could not open VRT source: {path}")
@@ -2207,10 +2304,10 @@ def _build_vrt(
             pass
 
 
-def _write_manifest(path: Path, payload: dict, overwrite: bool) -> None:
+def _write_manifest(path: Path, payload: dict, overwrite: bool, cancel_event=None) -> None:
     if path.exists() and not overwrite:
         raise GSIError(f"Output already exists; pass --overwrite: {path}")
-    _atomic_json_write(path, payload)
+    _atomic_json_write(path, payload, cancel_event=cancel_event)
 
 
 def _hgt_region(tile: str) -> GSIRegion:
@@ -2257,6 +2354,7 @@ def _archive_blocks_parallel(
     progress: Optional[ProgressCallback] = None,
     progress_offset: int = 0,
     progress_total: Optional[int] = None,
+    point_grid: bool = False,
 ) -> list[GSIBlock]:
     total = progress_total if progress_total is not None else len(entries)
     worker_count = _gsi_archive_worker_count(len(entries))
@@ -2272,6 +2370,7 @@ def _archive_blocks_parallel(
                     cancel_event=cancel_event,
                     payload_cache_root=payload_cache_root,
                     archive_digest=entry.get("sha256"),
+                    point_grid=point_grid,
                 )
             )
             _report(
@@ -2300,11 +2399,11 @@ def _archive_blocks_parallel(
                 source_crs,
                 str(payload_cache_root),
                 entry.get("sha256"),
+                point_grid,
             )
             futures[future] = entry
         blocks = []
-        for index, future in enumerate(as_completed(futures), 1):
-            _check_cancel(cancel_event)
+        for index, future in enumerate(_completed_futures(futures, cancel_event), 1):
             blocks.extend(future.result())
             _report(
                 progress,
@@ -2317,10 +2416,7 @@ def _archive_blocks_parallel(
         executor = None
         return blocks
     except GSICancelled:
-        for future in futures:
-            future.cancel()
-        if executor is not None:
-            executor.shutdown(wait=False, cancel_futures=True)
+        _cancel_process_pool(executor, futures)
         raise
     except BrokenProcessPool:
         if executor is not None:
@@ -2338,6 +2434,7 @@ def _archive_blocks_parallel(
                     cancel_event=cancel_event,
                     payload_cache_root=payload_cache_root,
                     archive_digest=entry.get("sha256"),
+                    point_grid=point_grid,
                 )
             )
             _report(
@@ -2387,6 +2484,7 @@ def _build_region(
                 progress=progress,
                 progress_offset=progress_offset,
                 progress_total=report_total,
+                point_grid=point_grid,
             )
         )
     else:
@@ -2402,6 +2500,7 @@ def _build_region(
                     metadata_cache=metadata_cache,
                     payload_cache_root=payload_cache_root,
                     archive_digest=entry.get("sha256"),
+                    point_grid=point_grid,
                 )
             )
             _report(
@@ -2417,7 +2516,11 @@ def _build_region(
     resolution_name, arcsec = _target_resolution(
         blocks, target_resolution or options.resolution
     )
-    raster, resolution_deg = _grid_for_region(region, arcsec, point_grid=point_grid)
+    _check_cancel(cancel_event)
+    raster, resolution_deg = _grid_for_region(
+        region, arcsec, point_grid=point_grid,
+        source_bytes=sum(block.values.nbytes for block in blocks),
+    )
     source_counts: dict[str, int] = {product: 0 for product in PRODUCTS}
     ordered_blocks = sorted(
         blocks,
@@ -2435,7 +2538,10 @@ def _build_region(
         )
         source_counts[block.product] += inserted
 
-    valid = np.isfinite(raster)
+    _check_cancel(cancel_event)
+    valid_cells = int(np.count_nonzero(np.isfinite(raster)))
+    if not valid_cells:
+        raise GSIError(f"No valid GSI elevation data for {region.label}")
     output_name = f"{region.label}_GSI_{resolution_name}.tif"
     output_path = options.output_dir / output_name
     output_metadata = {
@@ -2472,9 +2578,9 @@ def _build_region(
         "source_resolution_arcsec": arcsec,
         "width": int(raster.shape[1]),
         "height": int(raster.shape[0]),
-        "valid_cells": int(valid.sum()),
-        "missing_cells": int((~valid).sum()),
-        "coverage_percent": float(valid.mean() * 100.0),
+        "valid_cells": valid_cells,
+        "missing_cells": raster.size - valid_cells,
+        "coverage_percent": valid_cells * 100.0 / raster.size,
         "source_cell_counts": source_counts,
         "inputs": sorted(
             {
@@ -2501,6 +2607,8 @@ def build_gsi_dem(
     if not regions and not options.hgt_tiles:
         raise GSIError("Specify at least one --mesh-code, --bbox, or --hgt-tile")
     try:
+        _check_cancel(cancel_event)
+        _require_gdal()
         scan = _load_build_scan(
             options.input_dir,
             progress=progress,
@@ -2522,8 +2630,8 @@ def build_gsi_dem(
     jobs.extend((_hgt_region(tile), True, "1arcsec") for tile in options.hgt_tiles)
     job_entries: list[list[dict]] = []
     all_candidates: list[dict] = []
-    for region, _point_grid, _forced_resolution in jobs:
-        candidates = _candidate_entries(scan, region)
+    for region, point_grid, _forced_resolution in jobs:
+        candidates = _candidate_entries(scan, region, point_grid=point_grid)
         job_entries.append(candidates)
         all_candidates.extend(candidates)
 
@@ -2557,7 +2665,6 @@ def build_gsi_dem(
     payload_cache_root = _gsi_cache_root(options.input_dir)
     overall_done = verify_total
     for index, (region, point_grid, forced_resolution) in enumerate(jobs, 1):
-        _check_cancel(cancel_event)
         entries = job_entries[index - 1]
         archive_offset = overall_done
 
@@ -2570,6 +2677,7 @@ def build_gsi_dem(
             report_overall(archive_offset + completed, f"Build: {message}")
 
         try:
+            _check_cancel(cancel_event)
             path, metadata = _build_region(
                 region,
                 entries,
@@ -2596,6 +2704,11 @@ def build_gsi_dem(
             result.failures.append({"region": region.label, "error": str(exc)})
             overall_done = archive_offset + len(entries) + 1
             report_overall(overall_done, f"Failed: {region.label}")
+
+    if cancel_event is not None and cancel_event.is_set():
+        result.cancelled = True
+    if result.cancelled or not output_paths:
+        return result
 
     tif_outputs = [path for path in output_paths if path.suffix.lower() == ".tif"]
     if options.make_vrt and tif_outputs:
@@ -2642,16 +2755,21 @@ def build_gsi_dem(
         "cancelled": result.cancelled,
     }
     try:
-        _write_manifest(manifest_path, manifest, options.overwrite)
+        _write_manifest(manifest_path, manifest, options.overwrite, cancel_event)
         result.manifest = str(manifest_path)
+    except GSICancelled:
+        result.cancelled = True
+        return result
     except Exception as exc:
         result.failures.append({"stage": "manifest", "error": str(exc)})
 
-    if not result.cancelled:
-        report_overall(overall_total, "Finalized")
+    report_overall(overall_total, "Finalized")
 
     if result.vrt:
         result.recommended_custom_dem = result.vrt
-    elif len(result.outputs) == 1 and result.outputs[0].lower().endswith(".tif"):
+    elif (
+        len(output_paths) == len(regions) == len(tif_outputs) == 1
+        and all(float(bound).is_integer() for bound in regions[0].bounds)
+    ):
         result.recommended_custom_dem = result.outputs[0]
     return result

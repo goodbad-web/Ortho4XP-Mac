@@ -22,7 +22,7 @@
 
 from logging import getLogger
 from os import path, replace, walk
-from math import floor
+from math import floor, isfinite
 from .xplnedsf2 import getDSFproperties  ## isDSFoverlay not needed any more
 from .muxp_math import doBoundingRectanglesIntersect, segmentToBox
 from .MUXP_FILE_DEFS import *
@@ -80,6 +80,13 @@ def readMuxpFile(filename, logname):
                 log.info("Data-element: {}".format(new_datalist[-1]))
     return d, None
 
+def _finite_float(value):
+    number = float(value)
+    if not isfinite(number):
+        raise ValueError("numeric value must be finite")
+    return number
+
+
 def validate_muxp(d, logname):
     """
     Validates values in read muxp dictionary d and turns them inside d to correct format
@@ -109,6 +116,10 @@ def validate_muxp(d, logname):
             d["elevation_step"] = float(d["elevation_step"])
         except ValueError:
             err = "elevation_step is not of type float"
+            log.error(err)
+            return -7, err
+        if not isfinite(d["elevation_step"]) or d["elevation_step"] < MIN_ELEVATION_STEP:
+            err = "elevation_step must be finite and at least 1/65535 meters"
             log.error(err)
             return -7, err
     else:
@@ -200,18 +211,21 @@ def validate_muxp(d, logname):
                     log.error("Command {}: For parameter {} missing value, command {} skipped.".format(i+1, parameter, c["_command_info"]))
                     errors += 1
                     skipped_commands.add(i)
+                    continue
                 for t, val_type in enumerate(PARAMETER_TYPES[parameter]):
                     if val_type == "float": 
                         try:
-                            d["commands"][i][parameter][t] = float(c[parameter][t])
+                            d["commands"][i][parameter][t] = _finite_float(c[parameter][t])
                         except ValueError:
                             log.error("Command {}: For {}. element of parameter {} wrong type (float would be required), command {} skipped.".format(i+1, t+1, parameter, c["_command_info"]))
+                            errors += 1
                             skipped_commands.add(i)
                     if val_type == "int": 
                         try:
-                            d["commands"][i][parameter][t] = int(float(c[parameter][t]))
+                            d["commands"][i][parameter][t] = int(_finite_float(c[parameter][t]))
                         except ValueError:
                             log.error("Command {}: For {}. element of parameter {} wrong type (int would be required), command {} skipped.".format(i+1, t+1, parameter, c["_command_info"]))
+                            errors += 1
                             skipped_commands.add(i)
                 if len(d["commands"][i][parameter] ) == 1: ### If parameter has just one value, get rid of array
                     d["commands"][i][parameter] = d["commands"][i][parameter][0]
@@ -230,16 +244,18 @@ def validate_muxp(d, logname):
                     for t, val_type in enumerate(LIST_TYPES[parameter]):
                         if val_type == "float": 
                             try:
-                                d["commands"][i][parameter][j][t] = float(listline[t])
+                                d["commands"][i][parameter][j][t] = _finite_float(listline[t])
                             except ValueError:
                                 log.error("Command {}: For {}. element in line {} of list {} wrong type (float would be required), command {} skipped.".format(i+1, t+1, j+1, parameter, c["_command_info"]))
+                                errors += 1
                                 skipped_commands.add(i)
                         if val_type == "int":  
                                 try:
-                                    d["commands"][i][parameter][j][t] = int(float(listline[t]))
+                                    d["commands"][i][parameter][j][t] = int(_finite_float(listline[t]))
                                 except ValueError:
                                     log.info("     listline: {}".format(listline))
                                     log.error("Command {}: For {}. element in line {} of list {} wrong type (int would be required), command {} skipped.".format(i+1, t+1, j+1, parameter, c["_command_info"]))
+                                    errors += 1
                                     skipped_commands.add(i)
                     if len(d["commands"][i][parameter][j]) == 1: ### If line of list has just one value, simplify array
                         d["commands"][i][parameter][j] = d["commands"][i][parameter][j][0]

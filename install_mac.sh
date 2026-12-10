@@ -74,13 +74,15 @@ fi
 # Upgrade pip and install dependencies using the exact environment Python.
 "$venv_python" -m pip install --upgrade pip
 
-# Install dependencies from requirements.txt
-# Note: GDAL needs to match the system version
-"$venv_python" -m pip install -r requirements.txt
+# Resolve the Python bindings against the Homebrew GDAL used for compilation.
+gdal_bin="$(brew --prefix gdal)/bin"
+gdal_version="$("$gdal_bin/gdal-config" --version)"
+PATH="$gdal_bin:$PATH" "$venv_python" -m pip install -r requirements.txt "GDAL==$gdal_version"
 
 # Fail setup if the installed environment is internally inconsistent or cannot
 # import the application's complete startup dependency graph.
 "$venv_python" -m pip check
+"$venv_python" -c 'from osgeo import gdal, osr'
 "$venv_python" -c 'import Ortho4XP'
 
 echo "Installation complete. Run '.venv/bin/python Ortho4XP.py' to start Ortho4XP."

@@ -370,13 +370,13 @@ def test_convert_texture_passes_png_to_dds_converter_for_webp(
 
     converter_inputs = []
 
-    def fake_call(command, **_kwargs):
+    def fake_converter(command):
         converter_inputs.append(command[-2])
         Path(command[-1]).parent.mkdir(parents=True, exist_ok=True)
         write_dxt1(command[-1])
         return 0
 
-    monkeypatch.setattr(IMG.subprocess, "call", fake_call)
+    monkeypatch.setattr(IMG, "_run_dds_converter", fake_converter)
     assert IMG.convert_texture(tile, 0, 0, 16, "BI") == 1
     assert converter_inputs
     assert converter_inputs[0].endswith(".png")

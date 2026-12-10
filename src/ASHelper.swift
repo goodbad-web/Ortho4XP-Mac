@@ -732,21 +732,65 @@ class MetalCompressor {
     }
 }
 
-struct CachedMask {
+private struct MaskCacheKey: Equatable {
+    let path: String
+    let device: dev_t
+    let inode: ino_t
+    let size: off_t
+    let modificationSeconds: Int
+    let modificationNanoseconds: Int
+
+    init?(path: String) {
+        var status = stat()
+        guard stat(path, &status) == 0 else { return nil }
+        self.path = path
+        device = status.st_dev
+        inode = status.st_ino
+        size = status.st_size
+        modificationSeconds = status.st_mtimespec.tv_sec
+        modificationNanoseconds = status.st_mtimespec.tv_nsec
+    }
+}
+
+private struct CachedMask {
+    let key: MaskCacheKey
     let image: CIImage
     let hasExplicitAlpha: Bool
 }
 
-// Memory Cache for mask images to eliminate repetitive disk I/O
-let maskCacheLock = NSLock()
-var maskCache: [String: CachedMask] = [:]
+private let maskCacheLock = NSLock()
+private let maskCacheLimit = 16
+private var maskCache: [CachedMask] = []
 
-func imageHasExplicitAlpha(at url: URL) -> Bool? {
-    guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-          let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
-        return nil
+private func loadCachedMask(path: String) -> CachedMask? {
+    guard let key = MaskCacheKey(path: path) else { return nil }
+    maskCacheLock.lock()
+    if let index = maskCache.firstIndex(where: { $0.key == key }) {
+        let cached = maskCache.remove(at: index)
+        maskCache.append(cached)
+        maskCacheLock.unlock()
+        return cached
     }
+    maskCacheLock.unlock()
 
+    let url = URL(fileURLWithPath: path)
+    guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+          let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+          let hasExplicitAlpha = imageHasExplicitAlpha(image) else { return nil }
+    let entry = CachedMask(key: key, image: CIImage(cgImage: image), hasExplicitAlpha: hasExplicitAlpha)
+
+    maskCacheLock.lock()
+    defer { maskCacheLock.unlock() }
+    // A file replaced during decode must not evict a newer cached version.
+    if MaskCacheKey(path: path) == key {
+        maskCache.removeAll { $0.key.path == path }
+        maskCache.append(entry)
+        if maskCache.count > maskCacheLimit { maskCache.removeFirst() }
+    }
+    return entry
+}
+
+private func imageHasExplicitAlpha(_ image: CGImage) -> Bool? {
     switch image.alphaInfo {
     case .first, .last, .premultipliedFirst, .premultipliedLast, .alphaOnly:
         return true
@@ -955,7 +999,7 @@ func cpuPreprocessedImage(
         let maskURL = URL(fileURLWithPath: maskPath)
         guard let maskSource = CGImageSourceCreateWithURL(maskURL as CFURL, nil),
               let maskImage = CGImageSourceCreateImageAtIndex(maskSource, 0, nil),
-              let hasExplicitAlpha = imageHasExplicitAlpha(at: maskURL) else {
+              let hasExplicitAlpha = imageHasExplicitAlpha(maskImage) else {
             return nil
         }
         maskRaw = getRawRGBA(cgImage: maskImage)
@@ -1634,28 +1678,7 @@ func convertCGImageWithPreprocess(
     // 1. Blend mask if present (via in-memory Mask Cache)
     if maskPath != "none" && maskPath != "" {
         let maskStarted = CFAbsoluteTimeGetCurrent()
-        let maskURL = URL(fileURLWithPath: maskPath)
-        var cachedMask: CachedMask? = nil
-        maskCacheLock.lock()
-        if let cached = maskCache[maskPath] {
-            cachedMask = cached
-            maskCacheLock.unlock()
-        } else {
-            maskCacheLock.unlock()
-            if FileManager.default.fileExists(atPath: maskPath),
-               let maskSource = CGImageSourceCreateWithURL(maskURL as CFURL, nil),
-               let maskCGImage = CGImageSourceCreateImageAtIndex(maskSource, 0, nil),
-               let hasExplicitAlpha = imageHasExplicitAlpha(at: maskURL) {
-                let loaded = CIImage(cgImage: maskCGImage)
-                let entry = CachedMask(image: loaded, hasExplicitAlpha: hasExplicitAlpha)
-                maskCacheLock.lock()
-                maskCache[maskPath] = entry
-                cachedMask = entry
-                maskCacheLock.unlock()
-            }
-        }
-
-        guard let cachedMask else {
+        guard let cachedMask = loadCachedMask(path: maskPath) else {
             reportError("ASHelper: Failed to load mask image '\(maskPath)'.")
             return false
         }
@@ -2284,8 +2307,6 @@ private func processMetalFXDirectDDSItem(
     var alphaMode = "opaque"
     var fallbackReason: String?
 
-    try? FileManager.default.removeItem(atPath: item.output)
-
     do {
         guard let runtime else {
             throw MetalFXSpatialError.execution("metal_runtime")
@@ -2466,7 +2487,6 @@ private func processTensorOpsDirectDDSItem(
     var readbackMs = 0.0
     var ddsMs = 0.0
     var fallbackReason: String?
-    try? FileManager.default.removeItem(atPath: item.output)
 
     do {
         guard let runtime else {
@@ -4762,20 +4782,23 @@ private final class ServerSharedMemoryMapping {
         let posixName = name.hasPrefix("/") ? name : "/" + name
         let fileDescriptor = serverShmOpen(name: posixName, flags: flags)
         guard fileDescriptor >= 0 else {
+            reportError("ASHelper: shm_open failed (errno \(errno)).")
             throw NSError(domain: "ASHelper", code: 22, userInfo: [
-                NSLocalizedDescriptionKey: "shared_memory_open_failed_\(errno)"
+                NSLocalizedDescriptionKey: "shared_memory_unavailable:shm_open"
             ])
         }
         let protection = writable ? (PROT_READ | PROT_WRITE) : PROT_READ
-        let mapped = mmap(nil, capacity, protection, MAP_SHARED, fileDescriptor, 0)
-        guard mapped != MAP_FAILED else {
+        guard let mapped = mmap(nil, capacity, protection, MAP_SHARED, fileDescriptor, 0),
+              mapped != MAP_FAILED else {
+            let mapErrno = errno
             close(fileDescriptor)
+            reportError("ASHelper: mmap failed (errno \(mapErrno)).")
             throw NSError(domain: "ASHelper", code: 23, userInfo: [
-                NSLocalizedDescriptionKey: "shared_memory_map_failed_\(errno)"
+                NSLocalizedDescriptionKey: "shared_memory_unavailable:mmap"
             ])
         }
         self.fileDescriptor = fileDescriptor
-        self.mapped = mapped!
+        self.mapped = mapped
         self.capacity = capacity
         self.offset = offset
     }
@@ -4951,7 +4974,7 @@ private func serverSharedConvertTask(
             taskID,
             success: false,
             backend: "shared_memory",
-            error: String(describing: error)
+            error: error.localizedDescription
         )
     }
 }
@@ -5543,4 +5566,16 @@ else if args[1] == "--convert-batch-v3" {
         failureState.reportFailures()
         exit(1)
     }
+}
+else {
+    fail("""
+    ASHelper: unknown command '\(args[1])'.
+    Usage: ASHelper <command> [arguments]
+    Commands:
+      --serve, --capabilities
+      --convert, --convert-batch, --convert-batch-v2, --convert-batch-v3
+      --ci-lanczos-upscale
+      --metalfx-spatial-upscale, --metalfx-spatial-upscale-batch, --metalfx-spatial-dds-batch
+      --tensorops-upscale, --tensorops-upscale-batch, --tensorops-dds-batch
+    """)
 }

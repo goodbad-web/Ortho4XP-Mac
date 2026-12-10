@@ -1,5 +1,6 @@
 """Pure helpers for DSF point-budget diagnostics and auto-reduction."""
 
+from array import array
 from math import floor
 
 
@@ -81,6 +82,10 @@ def retry_stage_for_settings(changed_settings):
     return "vector data" if "vector data" in stages else "mesh"
 
 
+def elevation_codes_fit(lowest, highest):
+    return 0 <= lowest <= highest <= 65535
+
+
 def summarize_dsf_pools(
     textured_node_count,
     pool_lengths,
@@ -118,7 +123,8 @@ def summarize_dsf_pools(
         if plane <= 0:
             reasons.append(f"pool {index} has an invalid plane count")
         try:
-            data_length = len(pool_data[index])
+            data = pool_data[index]
+            data_length = len(data)
         except (IndexError, KeyError, TypeError):
             reasons.append(f"pool {index} has no data")
             continue
@@ -127,6 +133,12 @@ def summarize_dsf_pools(
                 f"pool {index} data length {data_length} does not match "
                 f"plane {plane} * points {length}"
             )
+        elif plane >= 3 and 0 < length <= 65535:
+            # Native unsigned-short pools already passed the pre-cast check.
+            if not (isinstance(data, array) and data.typecode == "H"):
+                elevations = data[2::plane]
+                if not elevation_codes_fit(min(elevations), max(elevations)):
+                    reasons.append(f"pool {index} has an elevation outside the 16-bit range")
         if length:
             active_lengths.append(length)
 

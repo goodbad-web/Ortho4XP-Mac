@@ -105,7 +105,7 @@ def recut_water_tris(node_coords, tri_idx, tri_types):
                    node_coords[5 * b: 5 * b + 5] +
                    node_coords[5 * c: 5 * c + 5]
                    ) / 3.0
-            node_types[next_n] = tri_types[i]
+            node_types[next_n] = 1 << tri_types[i]
             node_is_coast[next_n] = False
             tri_idx[3 * i: 3 * i + 3] = (a,b,next_n)
             tri_idx[3 * next_t: 3 * next_t + 6] = (b,c,next_n,c,a,next_n)

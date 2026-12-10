@@ -26,7 +26,8 @@ from .xplnedsf2 import *
 from logging import getLogger
 from .muxp_math import *
 from copy import deepcopy
-from math import acos
+from math import acos, ceil, isfinite
+from .MUXP_FILE_DEFS import MIN_ELEVATION_STEP
 from .obj_ex_import import *
     
 class muxpArea:
@@ -1139,6 +1140,8 @@ class muxpArea:
         OPTION FOR FUTURE: use area limits for scaling lat/lon values.
         """
         ############## TBD: Also adapt the vertex normals (perhaps only in case dsf has no raster) ################
+        if not isfinite(elevscal) or elevscal < MIN_ELEVATION_STEP:
+            raise ValueError("elevation_step must be finite and at least 1/65535 meters")
         newPools = [] # create new pools for the new vertices, these are the according indices  ##### TBD: check for existing pools first that might be used ########
         for t in self.atrias:
             for vt in range(3): #all vertices of tria t 
@@ -1240,31 +1243,29 @@ class muxpArea:
                                 else:
                                     self.dsf.Scalings[-1][2][1] = self.elev_base_min  # use same base as original mesh; if new vertices will be lower, pool will be adapted below when scale is checked ## NEW 18.12.20
                                 self.log.debug("This new pool received base elevation of {} meters and allows to go additional {} meters up".format(self.dsf.Scalings[-1][2][1], self.dsf.Scalings[-1][2][0]))
-                        ## Check new scaling for vertex and adapt as required based on multipliers / offsets give
-                        scale_checked = False
-                        while not scale_checked:
-                            scale_checked = True #assume test will passed, will be set False if on check does not pass
-                            for j in range(len(v)): #check for each plane j if v could fit between minimum and maximum reach of scale
-                                if v[j] < self.dsf.Scalings[-1][j][1]: #v at plane j is lower than scaling allows
-                                    if abs(v[j] - self.dsf.Scalings[-1][j][1]) < 1e-7:  #### NEW 17.12. compare rounded to 1 cm #####
-                                        self.log.warning("Current vertex {} moved slightly out of pool bounds. Set plane {} to minimum {}".format(v, j, self.dsf.Scalings[-1][j][1]))
-                                        v[j] = self.dsf.Scalings[-1][j][1]
-                                        t[vt][j] = self.dsf.Scalings[-1][j][1]
-                                    else:
-                                        self.log.debug("  Vertex in plane {} has value {} and thus lower than allowed scaling minimum {}.".format(j, v[j], self.dsf.Scalings[-1][j][1]))
-                                        self.dsf.Scalings[-1][j][1] -= self.dsf.Scalings[-1][j][0] #subtract one scalefactor from base
-                                        scale_checked = False #check if new scaling fits
-                                        self.log.warning("  Vertex {} does not fit to scaling. Reduced scaling base for plane {} to {}!".format(v, j, self.dsf.Scalings[-1][j][1]))
-                                if v[j] > self.dsf.Scalings[-1][j][1] + self.dsf.Scalings[-1][j][0]: #v at plane j is higher than scaling allows
-                                    if abs(v[j] - self.dsf.Scalings[-1][j][1] - self.dsf.Scalings[-1][j][0]) < 1e-7:  #### NEW 17.12. compare rounded to 1 cm #####
-                                        self.log.warning("Current vertex {} moved slightly out of pool bounds. Set plane {} to maximum {}".format(v, j, self.dsf.Scalings[-1][j][1] + self.dsf.Scalings[-1][j][0]))
-                                        v[j] = self.dsf.Scalings[-1][j][1] + self.dsf.Scalings[-1][j][0]
-                                        t[vt][j] = self.dsf.Scalings[-1][j][1] + self.dsf.Scalings[-1][j][0]
-                                    else:
-                                        self.log.debug("  Vertex in plane {} has value {} and thus higher than allowed scaling maximum {}.".format(j, v[j], self.dsf.Scalings[-1][j][1] + self.dsf.Scalings[-1][j][0]))
-                                        self.dsf.Scalings[-1][j][1] += self.dsf.Scalings[-1][j][0] #add one scalefactor to base
-                                        scale_checked = False #check if new scaling fits
-                                        self.log.warning("  Vertex {} does not fit to scaling. Increased scaling base for plane {} to {}!".format(v, j, self.dsf.Scalings[-1][j][1]))
+                        # Move each pool bound by whole scale intervals to fit the vertex.
+                        for j, value in enumerate(v):
+                            scale, lower = self.dsf.Scalings[-1][j]
+                            upper = lower + scale
+                            tolerance = 1e-7
+                            if not all(isfinite(number) for number in (value, lower, upper)):
+                                raise ValueError(f"Invalid DSF coordinate or scale in plane {j}")
+                            if not lower - tolerance <= value <= upper + tolerance:
+                                if scale <= 0:
+                                    raise ValueError(f"Cannot fit DSF vertex in plane {j} with scale {scale}")
+                                distance = max(lower - value, value - upper)
+                                intervals = (distance - tolerance) / scale
+                                if not isfinite(intervals):
+                                    raise ValueError(f"Cannot fit DSF vertex in plane {j} with scale {scale}")
+                                shifts = ceil(intervals) * (-1 if value < lower else 1)
+                                lower += shifts * scale
+                                upper = lower + scale
+                                if not lower - tolerance <= value <= upper + tolerance:
+                                    raise ValueError(f"Cannot fit DSF vertex in plane {j} with scale {scale}")
+                                self.dsf.Scalings[-1][j][1] = lower
+                            snapped = min(max(value, lower), upper)
+                            if snapped != value:
+                                v[j] = t[vt][j] = snapped
                         poolID4v = len(self.dsf.Scalings) - 1 #ID for the pool is the last one added
                         self.log.debug("  New pool with index {} and scaling {} added to insert vertex {}.".format(poolID4v, self.dsf.Scalings[poolID4v], v))
                         newPools.append(poolID4v)

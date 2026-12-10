@@ -522,14 +522,9 @@ def record_water_tris(tile, mesh_list=None):
                     )
 
                     def add_to_dico(tx, ty):
-                        if (tx, ty) in target_dico:
-                            target_dico[(tx, ty)].append(
-                                (lat1, lon1, lat2, lon2, lat3, lon3)
-                            )
-                        elif tx == til_x and ty == til_y:
-                            target_dico[(tx, ty)] = [
-                                (lat1, lon1, lat2, lon2, lat3, lon3)
-                            ]
+                        target_dico.setdefault((tx, ty), []).append(
+                            (lat1, lon1, lat2, lon2, lat3, lon3)
+                        )
 
                     add_to_dico(til_x, til_y)
                     if a == 0:

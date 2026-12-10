@@ -22,3 +22,6 @@ Tiles/
 .Ortho4XP_ramdisk_state.json
 .Ortho4XP_ramdisk.lock
 **/.DS_Store
+Utils/build/
+/test_*.dds
+scratch/*.dds
