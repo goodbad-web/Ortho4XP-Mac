@@ -1,8 +1,10 @@
 import os
+import re
 import sys
 import shutil
 import locale
 from math import floor, cos, pi
+from concurrent.futures import Future
 import queue
 import threading
 from pathlib import Path
@@ -804,7 +806,7 @@ class Ortho4XP_GUI(tk.Tk):
 
     def choose_custom_build_dir(self):
         tmp = filedialog.askdirectory()
-        if tmp:
+        if tmp and not tmp.endswith("/"):
             tmp += "/"
         self.custom_build_dir.set(tmp)
 
@@ -1200,9 +1202,7 @@ class Ortho4XP_GSI_DEM(tk.Toplevel):
                 "Float32 legacy", "従来Float32"
             ),
         }
-        configured_storage_format = getattr(
-            CFG, "gsi_dem_storage_format", "compact_int16"
-        )
+        configured_storage_format = self._configured_storage_format()
         self.storage_format = tk.StringVar(
             value=self.storage_format_labels.get(
                 configured_storage_format, self.storage_format_labels["compact_int16"]
@@ -1386,6 +1386,16 @@ class Ortho4XP_GSI_DEM(tk.Toplevel):
         self._poll_queue()
         self._refresh_mesh_codes()
 
+    def _configured_storage_format(self):
+        coords = self.parent.get_lat_lon()
+        if coords is None:
+            return CFG.gsi_dem_storage_format
+        tile = CFG.Tile(*coords, self.parent.custom_build_dir.get())
+        config_file = tile._find_config()
+        if config_file:
+            tile.read_from_config(config_file)
+        return tile.gsi_dem_storage_format
+
     def choose_input_dir(self):
         selected = filedialog.askdirectory(parent=self, title=_ui_text("Choose GSI input folder", "GSI入力フォルダを選択"))
         if selected:
@@ -1431,7 +1441,7 @@ class Ortho4XP_GSI_DEM(tk.Toplevel):
             button.configure(state=button_state)
         self.cancel_button.configure(state="normal" if running else "disabled")
 
-    def _begin_worker(self, label, target, *args):
+    def _begin_worker(self, label, target, *args, **kwargs):
         if self.worker_thread is not None and self.worker_thread.is_alive():
             return 0
         self.cancel_event = threading.Event()
@@ -1447,6 +1457,7 @@ class Ortho4XP_GSI_DEM(tk.Toplevel):
                     *args,
                     progress=self._progress_callback,
                     cancel_event=self.cancel_event,
+                    **kwargs,
                 )
                 self.result_queue.put(("result", value, None))
             except GSI.GSICancelled:
@@ -1697,6 +1708,8 @@ class Ortho4XP_Custom_ZL(tk.Toplevel):
         self.coords = []
         self.polygon_list = []
         self.polyobj_list = []
+        self._preview_jobs = {}
+        self._tile_preview_poll_id = None
 
         tk.Toplevel.__init__(self)
         self.title("Preview / Custom zoomlevels")
@@ -1896,59 +1909,97 @@ class Ortho4XP_Custom_ZL(tk.Toplevel):
             self, "_tile_preview_request_id", 0
         ) + 1
         request_id = self._tile_preview_request_id
-        self.zoomlevel = int(self.zl_combo.get())
-        zoomlevel = self.zoomlevel
+        self._cancel_tile_preview_poll()
+        zoomlevel = int(self.zl_combo.get())
         provider_code = self.map_combo.get()
-        (tilxleft, tilytop) = GEO.wgs84_to_gtile(lat + 1, lon, zoomlevel)
-        (self.latmax, self.lonmin) = GEO.gtile_to_wgs84(
-            tilxleft, tilytop, zoomlevel
-        )
-        (self.xmin, self.ymin) = GEO.wgs84_to_pix(
-            self.latmax, self.lonmin, zoomlevel
-        )
-        (tilxright, tilybot) = GEO.wgs84_to_gtile(lat, lon + 1, zoomlevel)
-        (self.latmin, self.lonmax) = GEO.gtile_to_wgs84(
-            tilxright + 1, tilybot + 1, zoomlevel
-        )
-        (self.xmax, self.ymax) = GEO.wgs84_to_pix(
-            self.latmin, self.lonmax, zoomlevel
-        )
         filepreview = FNAMES.preview(lat, lon, zoomlevel, provider_code)
-        if os.path.isfile(filepreview) != True:
-            fargs_ctp = [lat, lon, zoomlevel, provider_code]
-            self.ctp_thread = threading.Thread(
-                target=IMG.create_tile_preview, args=fargs_ctp
-            )
-            self.ctp_thread.start()
-            self.after(
+        if filepreview not in self._preview_jobs and os.path.isfile(filepreview):
+            self.show_tile_preview(request_id, filepreview, lat, lon, zoomlevel)
+            return
+
+        job = self._preview_jobs.get(filepreview)
+        if job is None:
+            job = self._preview_jobs[filepreview] = Future()
+
+            def worker():
+                try:
+                    job.set_result(
+                        IMG.create_tile_preview(lat, lon, zoomlevel, provider_code)
+                    )
+                except Exception as error:
+                    job.set_exception(error)
+
+            threading.Thread(target=worker, daemon=True).start()
+        self._wait_for_tile_preview(request_id, filepreview, lat, lon, zoomlevel)
+
+    def _cancel_tile_preview_poll(self):
+        if self._tile_preview_poll_id is not None:
+            self.after_cancel(self._tile_preview_poll_id)
+            self._tile_preview_poll_id = None
+
+    def destroy(self):
+        self._cancel_tile_preview_poll()
+        super().destroy()
+
+    def _wait_for_tile_preview(self, request_id, filepreview, lat, lon, zoomlevel):
+        self._tile_preview_poll_id = None
+        if request_id != self._tile_preview_request_id or not self.winfo_exists():
+            return
+        job = self._preview_jobs[filepreview]
+        if not job.done():
+            self._tile_preview_poll_id = self.after(
                 50,
-                lambda: self._wait_for_tile_preview(
-                    request_id, filepreview, lat, lon
+                lambda: self._wait_for_tile_preview(request_id, filepreview, lat, lon, zoomlevel),
+            )
+            return
+        try:
+            success = job.result()
+        except Exception as error:
+            UI.vprint(
+                0,
+                UI.ui_text(
+                    f"Preview generation failed: {error}",
+                    f"プレビューを生成できませんでした: {error}",
                 ),
             )
+            success = False
         else:
-            self.show_tile_preview(request_id, filepreview, lat, lon)
-        return
+            if not success:
+                UI.vprint(0, UI.ui_text("Preview generation failed.", "プレビューを生成できませんでした。"))
+        if not success:
+            # Retry if the producer left no file. A partial file from a failed
+            # job must not be mistaken for a valid cached preview in this window.
+            if not os.path.isfile(filepreview):
+                del self._preview_jobs[filepreview]
+            return
+        del self._preview_jobs[filepreview]
+        self.show_tile_preview(request_id, filepreview, lat, lon, zoomlevel)
 
-    def _wait_for_tile_preview(self, request_id, filepreview, lat, lon):
+    def show_tile_preview(self, request_id, filepreview, lat, lon, zoomlevel=None):
         if request_id != getattr(self, "_tile_preview_request_id", 0):
             return
         try:
-            if self.ctp_thread.is_alive():
-                self.after(
-                    50,
-                    lambda: self._wait_for_tile_preview(
-                        request_id, filepreview, lat, lon
-                    ),
-                )
-                return
-        except:
-            pass
-        self.show_tile_preview(request_id, filepreview, lat, lon)
-
-    def show_tile_preview(self, request_id, filepreview, lat, lon):
-        if request_id != getattr(self, "_tile_preview_request_id", 0):
+            with Image.open(filepreview) as image:
+                photo = ImageTk.PhotoImage(image)
+            new_img_map = self.canvas.create_image(0, 0, anchor=NW, image=photo)
+        except (OSError, ValueError, tk.TclError) as error:
+            UI.vprint(
+                0,
+                UI.ui_text(
+                    f"Could not open the preview: {error}",
+                    f"プレビューを開けませんでした: {error}",
+                ),
+            )
             return
+        if zoomlevel is None:
+            zoomlevel = self.zoomlevel
+        self.zoomlevel = zoomlevel
+        tile_x, tile_y = GEO.wgs84_to_gtile(lat + 1, lon, zoomlevel)
+        self.latmax, self.lonmin = GEO.gtile_to_wgs84(tile_x, tile_y, zoomlevel)
+        self.xmin, self.ymin = tile_x * 256, tile_y * 256
+        tile_x, tile_y = GEO.wgs84_to_gtile(lat, lon + 1, zoomlevel)
+        self.latmin, self.lonmax = GEO.gtile_to_wgs84(tile_x + 1, tile_y + 1, zoomlevel)
+        self.xmax, self.ymax = (tile_x + 1) * 256, (tile_y + 1) * 256
         for item in self.polyobj_list:
             try:
                 self.canvas.delete(item)
@@ -1962,21 +2013,11 @@ class Ortho4XP_Custom_ZL(tk.Toplevel):
             self.canvas.delete(self.boundary)
         except:
             pass
-        try:
-            self.ctp_thread.join()
-        except:
-            pass
-        self.image = Image.open(filepreview)
-        self.photo = ImageTk.PhotoImage(self.image)
+        self.photo = photo
         self.map_x_res = self.photo.width()
         self.map_y_res = self.photo.height()
-        try:
-            self.img_map = self.canvas.create_image(
-                0, 0, anchor=NW, image=self.photo
-            )
-            self.canvas.config(scrollregion=self.canvas.bbox(ALL))
-        except:
-            return
+        self.img_map = new_img_map
+        self.canvas.config(scrollregion=self.canvas.bbox(ALL))
         if OsX:
             self.canvas.bind("<ButtonPress-1>", self.scroll_start)
             self.canvas.bind("<B1-Motion>", self.scroll_move)
@@ -2060,7 +2101,7 @@ class Ortho4XP_Custom_ZL(tk.Toplevel):
         self.canvas.xview_scroll(int(delta), "units")
 
     def _on_zoom_wheel(self, event):
-        current_zl = int(self.zl_choice.get())
+        current_zl = self.zoomlevel
         if event.delta > 0:
             new_zl = min(current_zl + 1, 13)
         else:
@@ -2499,8 +2540,14 @@ class Ortho4XP_Imagery_Cache(tk.Toplevel):
         self.cancel_event = cancel_event
         self._set_buttons("disabled")
         self.progress.configure(value=0, maximum=1)
+        if mode == "convert":
+            label = self.convert_button.cget("text")
+        elif apply:
+            label = self.apply_button.cget("text")
+        else:
+            label = self.cleanup_button.cget("text")
         self.status_var.set(
-            _ui_text("Running {}...".format(mode), "{}を実行中...".format(mode))
+            UI.ui_text(f"Running: {label}...", f"実行中: {label}...")
         )
 
         def progress_callback(done, total, result):
@@ -2766,6 +2813,9 @@ class Ortho4XP_Earth_Preview(tk.Toplevel):
         self.nx0 = int((8 * x0) // self.resolution)
         self.ny0 = int((8 * y0) // self.resolution)
         self._redraw_id = None
+        self._redraw_poll_id = None
+        self._preview_poll_id = None
+        self._earth_images = []
         if OsX:
             self.canvas.bind("<ButtonPress-1>", self.scroll_start)
             self.canvas.bind("<B1-Motion>", self.scroll_move)
@@ -2811,23 +2861,35 @@ class Ortho4XP_Earth_Preview(tk.Toplevel):
         )
 
     def refresh(self):
+        previous_dir = self.working_dir
         self.set_working_dir()
+        if self.working_dir != previous_dir:
+            self.apply_preview_existing_tiles({}, ())
         self.threaded_preview()
         return
 
     def threaded_preview(self):
         self._preview_request_id = getattr(self, "_preview_request_id", 0) + 1
         request_id = self._preview_request_id
-        self._preview_result = None
+        if self._preview_poll_id is not None:
+            self.after_cancel(self._preview_poll_id)
+        job = self._tile_scan_job = Future()
         tiles_todo = list(self.dico_tiles_todo.keys())
         working_dir = self.working_dir
         grouped = self.grouped
-        self._preview_thread = threading.Thread(
-            target=self.preview_existing_tiles,
-            args=(request_id, working_dir, grouped, tiles_todo),
+
+        def worker():
+            try:
+                job.set_result(
+                    self.preview_existing_tiles(request_id, working_dir, grouped, tiles_todo)
+                )
+            except Exception as error:
+                job.set_exception(error)
+
+        threading.Thread(target=worker, daemon=True).start()
+        self._preview_poll_id = self.after(
+            50, lambda: self._poll_preview_existing_tiles(request_id)
         )
-        self._preview_thread.start()
-        self.after(50, lambda: self._poll_preview_existing_tiles(request_id))
 
     def preview_existing_tiles(
         self, request_id, working_dir, grouped, tiles_todo
@@ -2845,8 +2907,7 @@ class Ortho4XP_Earth_Preview(tk.Toplevel):
         }
         tiles_done = {}
         if not os.path.isdir(working_dir):
-            self._preview_result = (request_id, tiles_done, tiles_todo)
-            return
+            return tiles_done, tiles_todo
         if not grouped:
             for dir_name in os.listdir(working_dir):
                 if "XP_" in dir_name:
@@ -2901,29 +2962,26 @@ class Ortho4XP_Earth_Preview(tk.Toplevel):
                                 if line[:15] == "default_website":
                                     prov = line.strip().split("=")[1][:4]
                                 elif line[:10] == "default_zl":
-                                    zl = int(line.strip().split("=")[1])
+                                    value = line.partition("=")[2].strip()
+                                    zl = int(value) if value.isdecimal() and len(value) <= 2 else ""
                                     break
                             tmpf.close()
                             if not prov:
                                 prov = "?"
                             if zl:
-                                color = dico_color[zl]
+                                color = dico_color.get(zl, "blue")
                             else:
                                 zl = "?"
                             content = prov + "\n" + str(zl)
                         else:
                             content = "?"
-                        linked = False
                         link = os.path.join(
                             CFG.custom_scenery_dir,
                             "zOrtho4XP_" + FNAMES.short_latlon(lat, lon),
                         )
-                        if os.path.isdir(link):
-                            if os.path.samefile(
-                                os.path.realpath(link),
-                                os.path.realpath(os.path.join(working_dir, dir_name)),
-                            ):
-                                linked = True
+                        linked = self._scenery_link_matches(
+                            link, os.path.join(working_dir, dir_name)
+                        )
                         tiles_done[(lat, lon)] = (color, content, dir_name, linked)
         elif grouped and os.path.isdir(
             os.path.join(working_dir, "Earth nav data")
@@ -2960,49 +3018,45 @@ class Ortho4XP_Earth_Preview(tk.Toplevel):
                             if line[:15] == "default_website":
                                 prov = line.strip().split("=")[1][:4]
                             elif line[:10] == "default_zl":
-                                zl = int(line.strip().split("=")[1])
+                                value = line.partition("=")[2].strip()
+                                zl = int(value) if value.isdecimal() and len(value) <= 2 else ""
                                 break
                         tmpf.close()
                         if not prov:
                             prov = "?"
                         if zl:
-                            color = dico_color[zl]
+                            color = dico_color.get(zl, "blue")
                         else:
                             zl = "?"
                         content = prov + "\n" + str(zl)
                     else:
                         content = "?"
-                    linked = False
                     link = os.path.join(
                         CFG.custom_scenery_dir,
                         "zOrtho4XP_" + os.path.basename(working_dir),
                     )
-                    if os.path.isdir(link) and os.path.samefile(
-                        os.path.realpath(link), os.path.realpath(working_dir)
-                    ):
-                        linked = True
+                    linked = self._scenery_link_matches(link, working_dir)
                     tiles_done[(lat, lon)] = (color, content, dir_name, linked)
-        self._preview_result = (request_id, tiles_done, tiles_todo)
-        return
+        return tiles_done, tiles_todo
 
     def _poll_preview_existing_tiles(self, request_id):
-        if request_id != getattr(self, "_preview_request_id", 0):
+        self._preview_poll_id = None
+        if request_id != self._preview_request_id or not self.winfo_exists():
+            return
+        if not self._tile_scan_job.done():
+            self._preview_poll_id = self.after(
+                50, lambda: self._poll_preview_existing_tiles(request_id)
+            )
             return
         try:
-            if self._preview_thread.is_alive():
-                self.after(
-                    50, lambda: self._poll_preview_existing_tiles(request_id)
-                )
-                return
-        except:
+            tiles_done, _ = self._tile_scan_job.result()
+        except Exception as error:
+            UI.vprint(
+                0,
+                UI.ui_text(f"Could not scan tiles: {error}", f"タイルを読み込めませんでした: {error}"),
+            )
             return
-        if self._preview_result is None:
-            return
-        result_request_id, tiles_done, tiles_todo = self._preview_result
-        if result_request_id != request_id:
-            return
-        self._preview_result = None
-        self.apply_preview_existing_tiles(tiles_done, tiles_todo)
+        self.apply_preview_existing_tiles(tiles_done, list(self.dico_tiles_todo))
 
     def apply_preview_existing_tiles(self, tiles_done, tiles_todo):
         if self.dico_tiles_done:
@@ -3057,181 +3111,177 @@ class Ortho4XP_Earth_Preview(tk.Toplevel):
         return
 
     def trash(self):
-        if self.v_["OSM data"].get():
-            try:
-                shutil.rmtree(FNAMES.osm_dir(self.active_lat, self.active_lon))
-            except Exception as e:
-                UI.vprint(3, e)
-        if self.v_["Mask data"].get():
-            try:
-                shutil.rmtree(FNAMES.mask_dir(self.active_lat, self.active_lon))
-            except Exception as e:
-                UI.vprint(3, e)
-        if self.v_["Imagery cache"].get():
-            try:
-                import O4_RAMDisk_Utils
+        match = re.fullmatch(r"([+-][0-9]{2})([+-][0-9]{3})", self.latlon.get().strip())
+        if match:
+            lat, lon = map(int, match.groups())
+        if not match or not (-85 <= lat <= 84 and -180 <= lon <= 179):
+            UI.vprint(
+                0,
+                UI.ui_text(
+                    "Enter a valid active tile (e.g. +35+139).",
+                    "有効なアクティブタイルを入力してください（例 +35+139）。",
+                ),
+            )
+            return
+        if (lat, lon) != (self.active_lat, self.active_lon):
+            self._select_active_tile(lat, lon)
 
-                removed_from_ram = O4_RAMDisk_Utils.remove_tile_imagery(
-                    self.active_lat, self.active_lon
-                )
-                if not removed_from_ram:
-                    if os.path.islink(FNAMES.Imagery_dir):
-                        UI.vprint(
-                            0,
-                            _ui_text(
-                                "Imagery cache deletion was refused because RAM disk ownership is unknown.",
-                                "RAMディスクの所有状態を確認できないため、画像キャッシュの削除を拒否しました。",
-                            ),
-                        )
-                    else:
-                        shutil.rmtree(
-                            os.path.join(
-                                FNAMES.Imagery_dir,
-                                FNAMES.long_latlon(self.active_lat, self.active_lon),
-                            )
-                        )
-            except O4_RAMDisk_Utils.RamDiskError as e:
-                UI.vprint(0, f"[RAMDisk] Imagery cache deletion refused: {e}")
-            except Exception as e:
-                UI.vprint(3, e)
-        if self.v_["Tile (whole)"].get() and not self.grouped:
-            try:
-                shutil.rmtree(
-                    FNAMES.build_dir(
-                        self.active_lat, self.active_lon, self.custom_build_dir
-                    )
-                )
-            except Exception as e:
-                UI.vprint(3, e)
-            if (self.active_lat, self.active_lon) in self.dico_tiles_done:
-                for objid in self.dico_tiles_done[
-                    (self.active_lat, self.active_lon)
-                ][:2]:
+        for label, path_for_tile in (("OSM data", FNAMES.osm_dir), ("Mask data", FNAMES.mask_dir)):
+            if self.v_[label].get():
+                try:
+                    shutil.rmtree(path_for_tile(lat, lon))
+                except OSError as error:
+                    UI.vprint(3, error)
+        if self.v_["Imagery cache"].get():
+            self._delete_imagery_cache(lat, lon)
+        if self.grouped:
+            return
+
+        displayed_tile = self.dico_tiles_done.get((lat, lon))
+        dir_name = displayed_tile[2] if displayed_tile else FNAMES.tile_dir(lat, lon)
+        tile_dir = os.path.join(self.working_dir, dir_name)
+        whole_tile = self.v_["Tile (whole)"].get()
+        if not whole_tile and not self.v_["Tile (textures)"].get():
+            return
+        path = tile_dir if whole_tile else os.path.join(tile_dir, "textures")
+        try:
+            if os.path.islink(tile_dir):
+                raise OSError(UI.ui_text("Tile folder is a symlink.", "タイルフォルダはシンボリックリンクです。"))
+            shutil.rmtree(path)
+        except OSError as error:
+            UI.vprint(0, UI.ui_text(f"Could not delete {path}: {error}", f"{path} を削除できませんでした: {error}"))
+            return
+        if whole_tile:
+            if displayed_tile:
+                for objid in displayed_tile[:2]:
                     self.canvas.delete(objid)
-                del self.dico_tiles_done[(self.active_lat, self.active_lon)]
-        if self.v_["Tile (textures)"].get() and not self.grouped:
-            try:
-                shutil.rmtree(
-                    os.path.join(
-                        FNAMES.build_dir(
-                            self.active_lat,
-                            self.active_lon,
-                            self.custom_build_dir,
-                        ),
-                        "textures",
+                del self.dico_tiles_done[(lat, lon)]
+            self.threaded_preview()
+
+    def _delete_imagery_cache(self, lat, lon):
+        import O4_RAMDisk_Utils
+
+        try:
+            roots = O4_RAMDisk_Utils.imagery_cache_roots()
+            if roots:
+                cache_files = [
+                    path
+                    for root in roots
+                    for path in FNAMES.imagery_cache_files_for_tile(
+                        lat, lon, IMG.providers_dict, root=root
                     )
+                ]
+                if not O4_RAMDisk_Utils.remove_imagery_cache_files(cache_files):
+                    raise O4_RAMDisk_Utils.RamDiskConflict(
+                        UI.ui_text(
+                            "The RAM disk imagery cache became unavailable.",
+                            "RAMディスクの画像キャッシュが利用できなくなりました。",
+                        )
+                    )
+                return
+            if os.path.islink(FNAMES.Imagery_dir):
+                UI.vprint(
+                    0,
+                    UI.ui_text(
+                        "Imagery cache deletion was refused because RAM disk ownership is unknown.",
+                        "RAMディスクの所有状態を確認できないため、画像キャッシュの削除を拒否しました。",
+                    ),
                 )
-            except Exception as e:
-                UI.vprint(3, e)
-        return
+                return
+            for path in FNAMES.imagery_cache_files_for_tile(lat, lon, IMG.providers_dict):
+                path.unlink(missing_ok=True)
+        except (O4_RAMDisk_Utils.RamDiskError, OSError) as error:
+            UI.vprint(
+                0,
+                UI.ui_text(
+                    f"Could not delete the imagery cache for this tile: {error}",
+                    f"このタイルの画像キャッシュを削除できませんでした: {error}",
+                ),
+            )
 
     def select_tile(self, event):
         x = self.canvas.canvasx(event.x)
         y = self.canvas.canvasy(event.y)
-        (lat, lon) = [floor(t) for t in GEO.pix_to_wgs84(x, y, self.earthzl)]
+        lat, lon = (floor(value) for value in GEO.pix_to_wgs84(x, y, self.earthzl))
+        self._select_active_tile(lat, lon)
+
+    def _select_active_tile(self, lat, lon):
         self.active_lat = lat
         self.active_lon = lon
         self.latlon.set(FNAMES.short_latlon(lat, lon))
-        try:
-            self.canvas.delete(self.active_tile)
-        except:
-            pass
-        [x0, y0] = GEO.wgs84_to_pix(lat + 1, lon, self.earthzl)
-        [x1, y1] = GEO.wgs84_to_pix(lat, lon + 1, self.earthzl)
+        self.canvas.delete(self.active_tile)
+        x0, y0 = GEO.wgs84_to_pix(lat + 1, lon, self.earthzl)
+        x1, y1 = GEO.wgs84_to_pix(lat, lon + 1, self.earthzl)
         self.active_tile = self.canvas.create_rectangle(
             x0, y0, x1, y1, fill="", outline="yellow", width=3
         )
         self.parent.lat.set(lat)
         self.parent.lon.set(lon)
-        return
+
+    @staticmethod
+    def _scenery_link_matches(link, target):
+        try:
+            return os.path.islink(link) and os.path.isdir(link) and os.path.samefile(link, target)
+        except OSError:
+            return False
 
     def toggle_to_custom(self, event):
         x = self.canvas.canvasx(event.x)
         y = self.canvas.canvasy(event.y)
-        (lat, lon) = [floor(t) for t in GEO.pix_to_wgs84(x, y, self.earthzl)]
-        if (lat, lon) not in self.dico_tiles_done:
+        lat, lon = (floor(value) for value in GEO.pix_to_wgs84(x, y, self.earthzl))
+        selected = self.dico_tiles_done.get((lat, lon))
+        if selected is None:
             return
-        if not self.grouped:
-            link = os.path.join(
-                CFG.custom_scenery_dir,
-                "zOrtho4XP_" + FNAMES.short_latlon(lat, lon),
-            )
-            # target=os.path.realpath(os.path.join(self.working_dir,
-            # 'zOrtho4XP_'+FNAMES.short_latlon(lat,lon)))
-            target = os.path.realpath(
-                os.path.join(
-                    self.working_dir, self.dico_tiles_done[(lat, lon)][-1]
-                )
-            )
-            if os.path.isdir(link) and os.path.samefile(
-                os.path.realpath(link), target
-            ):
-                os.remove(link)
-                if not OsX:
-                    self.canvas.itemconfig(
-                        self.dico_tiles_done[(lat, lon)][0], stipple="gray12"
-                    )
-                else:
-                    self.canvas.itemconfig(
-                        self.dico_tiles_done[(lat, lon)][1],
-                        font=("Helvetica", "12", "normal"),
-                    )
-                return
-        elif self.grouped:
-            link = os.path.join(
-                CFG.custom_scenery_dir,
-                "zOrtho4XP_" + os.path.basename(self.working_dir),
-            )
+        if self.grouped:
+            link_name = "zOrtho4XP_" + os.path.basename(self.working_dir)
             target = os.path.realpath(self.working_dir)
-            if os.path.isdir(link) and os.path.samefile(
-                os.path.realpath(link), os.path.realpath(self.working_dir)
-            ):
-                os.remove(link)
-                for (lat0, lon0) in self.dico_tiles_done:
-                    if not OsX:
-                        self.canvas.itemconfig(
-                            self.dico_tiles_done[(lat0, lon0)][0],
-                            stipple="gray12",
-                        )
-                    else:
-                        self.canvas.itemconfig(
-                            self.dico_tiles_done[(lat0, lon0)][1],
-                            font=("Helvetica", "12", "normal"),
-                        )
-                return
-        # in case this was a broken link
-        try:
-            os.remove(link)
-        except:
-            pass
-        if ("dar" in sys.platform) or (
-            "win" not in sys.platform
-        ):  # Mac and Linux
-            os.system("ln -s " + ' "' + target + '" "' + link + '"')
+            affected = self.dico_tiles_done.values()
         else:
-            os.system('MKLINK /J "' + link + '" "' + target + '"')
-        if not self.grouped:
-            if not OsX:
-                self.canvas.itemconfig(
-                    self.dico_tiles_done[(lat, lon)][0], stipple="gray50"
+            link_name = FNAMES.tile_dir(lat, lon)
+            target = os.path.realpath(os.path.join(self.working_dir, selected[2]))
+            affected = (selected,)
+        link = os.path.join(CFG.custom_scenery_dir, link_name)
+        if not os.path.isdir(CFG.custom_scenery_dir):
+            UI.vprint(0, UI.ui_text("Select a valid Custom Scenery folder.", "有効なCustom Sceneryフォルダを選択してください。"))
+            return
+        try:
+            if os.path.islink(link):
+                if self._scenery_link_matches(link, target):
+                    os.unlink(link)
+                else:
+                    if not os.path.isdir(target):
+                        raise FileNotFoundError(target)
+                    os.unlink(link)
+                    os.symlink(target, link, target_is_directory=True)
+            elif os.path.lexists(link):
+                UI.vprint(
+                    0,
+                    UI.ui_text(
+                        f"Cannot replace existing file or folder: {link}",
+                        f"既存のファイルまたはフォルダを置き換えられません: {link}",
+                    ),
                 )
             else:
-                self.canvas.itemconfig(
-                    self.dico_tiles_done[(lat, lon)][1],
-                    font=("Helvetica", "12", "bold underline"),
-                )
-        else:
-            for (lat0, lon0) in self.dico_tiles_done:
-                if not OsX:
-                    self.canvas.itemconfig(
-                        self.dico_tiles_done[(lat0, lon0)][0], stipple="gray50"
-                    )
-                else:
-                    self.canvas.itemconfig(
-                        self.dico_tiles_done[(lat0, lon0)][1],
-                        font=("Helvetica", "12", "bold underline"),
-                    )
-        return
+                if not os.path.isdir(target):
+                    raise FileNotFoundError(target)
+                os.symlink(target, link, target_is_directory=True)
+        except OSError as error:
+            UI.vprint(
+                0,
+                UI.ui_text(
+                    f"Could not update the Custom Scenery link: {error}",
+                    f"Custom Sceneryのリンクを更新できませんでした: {error}",
+                ),
+            )
+        linked = self._scenery_link_matches(link, target)
+        for rectangle, label, _ in affected:
+            if OsX:
+                style = "bold underline" if linked else "normal"
+                self.canvas.itemconfig(label, font=("Helvetica", "12", style))
+            else:
+                self.canvas.itemconfig(rectangle, stipple="gray50" if linked else "gray12")
+        if self._preview_poll_id is not None:
+            self.threaded_preview()
 
     def add_tile(self, event):
         x = self.canvas.canvasx(event.x)
@@ -3307,104 +3357,78 @@ class Ortho4XP_Earth_Preview(tk.Toplevel):
         self.queue_redraw()
 
     def redraw_canvas(self):
-        x0 = self.canvas.canvasx(0)
-        y0 = self.canvas.canvasy(0)
-        if x0 < 0:
-            x0 = 0
-        if y0 < 0:
-            y0 = 0
+        self._redraw_id = None
+        if not self.winfo_exists():
+            return
+        x0 = max(0, self.canvas.canvasx(0))
+        y0 = max(0, self.canvas.canvasy(0))
         nx0 = int((8 * x0) // self.resolution)
         ny0 = int((8 * y0) // self.resolution)
-        if nx0 == self.nx0 and ny0 == self.ny0:
-            return
-        else:
-            self.nx0 = nx0
-            self.ny0 = ny0
-            try:
-                self.canvas.delete(self.canv_imgNW)
-            except:
-                pass
-            try:
-                self.canvas.delete(self.canv_imgNE)
-            except:
-                pass
-            try:
-                self.canvas.delete(self.canv_imgSW)
-            except:
-                pass
-            try:
-                self.canvas.delete(self.canv_imgSE)
-            except:
-                pass
-            fargs_rc = [nx0, ny0]
-            self.rc_thread = threading.Thread(
-                target=self.draw_canvas, args=fargs_rc
-            )
-            self.rc_thread.start()
-            return
+        if (nx0, ny0) != (self.nx0, self.ny0):
+            self.nx0, self.ny0 = nx0, ny0
+            self.draw_canvas(nx0, ny0)
 
     def draw_canvas(self, nx0, ny0):
-        fileprefix = os.path.join(
-            FNAMES.Utils_dir, "Earth", "Earth2_ZL" + str(self.earthzl) + "_"
-        )
-        filepreviewNW = fileprefix + str(nx0) + "_" + str(ny0) + ".jpg"
+        if self._redraw_poll_id is not None:
+            self.after_cancel(self._redraw_poll_id)
+        job = Future()
+        grid_size = 2 ** (self.earthzl - 3)
+        fileprefix = os.path.join(FNAMES.Utils_dir, "Earth", f"Earth2_ZL{self.earthzl}_")
+
+        def load_images():
+            images = []
+            try:
+                for y in range(ny0, min(ny0 + 2, grid_size)):
+                    for x in range(nx0, min(nx0 + 2, grid_size)):
+                        filename = f"{fileprefix}{x}_{y}.jpg"
+                        with Image.open(filename) as image:
+                            images.append((x, y, image.copy()))
+            except Exception as error:
+                job.set_exception(error)
+            else:
+                job.set_result(images)
+
+        threading.Thread(target=load_images, daemon=True).start()
+        self._redraw_poll_id = self.after(20, lambda: self._apply_earth_images(job))
+
+    def _apply_earth_images(self, job):
+        self._redraw_poll_id = None
+        if not self.winfo_exists():
+            return
+        if not job.done():
+            self._redraw_poll_id = self.after(20, lambda: self._apply_earth_images(job))
+            return
         try:
-            self.imageNW = Image.open(filepreviewNW)
-            self.photoNW = ImageTk.PhotoImage(self.imageNW)
-            self.canv_imgNW = self.canvas.create_image(
-                nx0 * 2 ** self.earthzl * 256 / 8,
-                ny0 * 2 ** self.earthzl * 256 / 8,
-                anchor=NW,
-                image=self.photoNW,
-            )
-            self.canvas.tag_lower(self.canv_imgNW)
-        except:
-            UI.lvprint(
+            photos = [(x, y, ImageTk.PhotoImage(image)) for x, y, image in job.result()]
+        except Exception as error:
+            UI.vprint(
                 0,
-                "Could not find Earth preview file",
-                filepreviewNW,
-                ", please update your installation from a fresh copy.",
+                UI.ui_text(
+                    f"Could not load the Earth preview: {error}",
+                    f"世界地図のプレビューを読み込めませんでした: {error}",
+                ),
             )
             return
-        if nx0 < 2 ** (self.earthzl - 3) - 1:
-            filepreviewNE = fileprefix + str(nx0 + 1) + "_" + str(ny0) + ".jpg"
-            self.imageNE = Image.open(filepreviewNE)
-            self.photoNE = ImageTk.PhotoImage(self.imageNE)
-            self.canv_imgNE = self.canvas.create_image(
-                (nx0 + 1) * 2 ** self.earthzl * 256 / 8,
-                ny0 * 2 ** self.earthzl * 256 / 8,
+        for item_id, _ in self._earth_images:
+            self.canvas.delete(item_id)
+        self._earth_images = []
+        for x, y, photo in photos:
+            item_id = self.canvas.create_image(
+                x * self.resolution / 8,
+                y * self.resolution / 8,
                 anchor=NW,
-                image=self.photoNE,
+                image=photo,
             )
-            self.canvas.tag_lower(self.canv_imgNE)
-        if ny0 < 2 ** (self.earthzl - 3) - 1:
-            filepreviewSW = fileprefix + str(nx0) + "_" + str(ny0 + 1) + ".jpg"
-            self.imageSW = Image.open(filepreviewSW)
-            self.photoSW = ImageTk.PhotoImage(self.imageSW)
-            self.canv_imgSW = self.canvas.create_image(
-                nx0 * 2 ** self.earthzl * 256 / 8,
-                (ny0 + 1) * 2 ** self.earthzl * 256 / 8,
-                anchor=NW,
-                image=self.photoSW,
-            )
-            self.canvas.tag_lower(self.canv_imgSW)
-        if (
-            nx0 < 2 ** (self.earthzl - 3) - 1
-            and ny0 < 2 ** (self.earthzl - 3) - 1
-        ):
-            filepreviewSE = (
-                fileprefix + str(nx0 + 1) + "_" + str(ny0 + 1) + ".jpg"
-            )
-            self.imageSE = Image.open(filepreviewSE)
-            self.photoSE = ImageTk.PhotoImage(self.imageSE)
-            self.canv_imgSE = self.canvas.create_image(
-                (nx0 + 1) * 2 ** self.earthzl * 256 / 8,
-                (ny0 + 1) * 2 ** self.earthzl * 256 / 8,
-                anchor=NW,
-                image=self.photoSE,
-            )
-            self.canvas.tag_lower(self.canv_imgSE)
-        return
+            self.canvas.tag_lower(item_id)
+            self._earth_images.append((item_id, photo))
+
+    def destroy(self):
+        for name in ("_redraw_id", "_redraw_poll_id", "_preview_poll_id"):
+            callback = getattr(self, name, None)
+            if callback is not None:
+                self.after_cancel(callback)
+                setattr(self, name, None)
+        super().destroy()
 
     def exit(self):
         self.destroy()

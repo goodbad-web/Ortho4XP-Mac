@@ -1,7 +1,10 @@
+import bz2
 import os
 import time
 import json
+import tempfile
 from math import pi, sin, cos, sqrt, atan, exp
+from xml.etree import ElementTree
 import numpy
 from shapely import geometry, ops
 
@@ -466,46 +469,96 @@ def include_roads(vector_map, tile, apt_array, apt_area):
 
 
 ################################################################################
+def _load_custom_osm(layer, cache_path, source_dir):
+    """Load standalone custom OSM or a cache bound to a directory of sources."""
+    signature_path = cache_path + ".sources.json"
+    has_sources = os.path.isdir(source_dir)
+    if os.path.isfile(cache_path) and not os.path.lexists(signature_path):
+        if not has_sources or not _is_generated_custom_osm(cache_path):
+            return bool(layer.update_dicosm(cache_path))
+    if not has_sources:
+        return None
+
+    def file_signature(path):
+        stat = os.stat(path)
+        return [stat.st_mtime_ns, stat.st_size, stat.st_ino]
+
+    def source_signature():
+        return {
+            name: file_signature(os.path.join(source_dir, name))
+            for name in sorted(os.listdir(source_dir), key=stable_id_key)
+        }
+
+    sources = source_signature()
+    if not sources:
+        return True
+    try:
+        with open(signature_path, encoding="utf-8") as signature_file:
+            signature = json.load(signature_file)
+        if (
+            signature == {"sources": sources, "aggregate": file_signature(cache_path)}
+            and layer.update_dicosm(cache_path)
+        ):
+            return True
+    except (OSError, ValueError):
+        pass
+    for name in sources:
+        UI.vprint(2, "      ", name)
+        if not layer.update_dicosm(os.path.join(source_dir, name)):
+            return False
+    if sources != source_signature():
+        raise OSError("custom OSM sources changed during aggregation")
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(cache_path))) as staging:
+        aggregate = os.path.join(staging, os.path.basename(cache_path))
+        if not layer.write_to_file(aggregate):
+            return False
+        signature = os.path.join(staging, "sources.json")
+        with open(signature, "w", encoding="utf-8") as signature_file:
+            json.dump(
+                {"sources": sources, "aggregate": file_signature(aggregate)},
+                signature_file,
+            )
+        os.replace(aggregate, cache_path)
+        os.replace(signature, signature_path)
+    return True
+
+
+def _is_generated_custom_osm(cache_path):
+    """Identify pre-signature aggregates without replacing standalone input."""
+    try:
+        with bz2.open(cache_path, "rb") as source:
+            _, root = next(ElementTree.iterparse(source, events=("start",)))
+            return root.tag == "osm" and root.get("generator") == "Ortho4XP"
+    except (OSError, EOFError, ElementTree.ParseError, StopIteration):
+        return False
+
+
+def _include_custom_osm(layer, cache_path, source_dir):
+    try:
+        return _load_custom_osm(layer, cache_path, source_dir)
+    except OSError as error:
+        UI.vprint(1, error)
+        return False
+
+
 def include_sea(vector_map, tile):
     UI.vprint(0, "-> Dealing with coastline")
     sea_layer = OSM.OSM_layer()
-    custom_source = False
-    custom_coastline = FNAMES.custom_coastline(tile.lat, tile.lon)
-    custom_coastline_dir = FNAMES.custom_coastline_dir(tile.lat, tile.lon)
-    if os.path.isfile(custom_coastline):
-        UI.vprint(1, "    * User defined custom coastline data detected.")
-        if not sea_layer.update_dicosm(
-            custom_coastline, input_tags=None, target_tags=None
-        ):
-            UI.exit_message_and_bottom_line("ERROR: Could not read custom coastline data.")
-            return 0
-        custom_source = True
-    elif os.path.isdir(custom_coastline_dir):
-        UI.vprint(
-            1,
-            "    * User defined custom coastline data detected ",
-            "(multiple files).",
+    custom_source = _include_custom_osm(
+        sea_layer,
+        FNAMES.custom_coastline(tile.lat, tile.lon),
+        FNAMES.custom_coastline_dir(tile.lat, tile.lon),
+    )
+    if custom_source is False:
+        UI.exit_message_and_bottom_line(
+            UI.ui_text(
+                "ERROR: Could not load custom coastline data.",
+                "エラー: カスタム海岸線データを読み込めませんでした。",
+            )
         )
-        has_custom_files = False
-        for osm_file in sorted(os.listdir(custom_coastline_dir), key=stable_id_key):
-            UI.vprint(2, "      ", osm_file)
-            if not sea_layer.update_dicosm(
-                os.path.join(custom_coastline_dir, osm_file),
-                input_tags=None,
-                target_tags=None,
-            ):
-                UI.exit_message_and_bottom_line(
-                    "ERROR: Could not read custom coastline data:", osm_file
-                )
-                return 0
-            has_custom_files = True
-        if has_custom_files:
-            if not sea_layer.write_to_file(custom_coastline):
-                UI.exit_message_and_bottom_line(
-                    "ERROR: Could not update custom coastline cache."
-                )
-                return 0
-        custom_source = True
+        return 0
+    if custom_source:
+        UI.vprint(1, "    * User defined custom coastline data detected.")
     else:
         queries = ['way["natural"="coastline"]']
         tags_of_interest = []
@@ -519,7 +572,9 @@ def include_sea(vector_map, tile):
         )
         if osm_result != OSM.OSM_COMPLETE:
             return osm_result
-    coastline = OSM.OSM_to_MultiLineString(sea_layer, tile.lat, tile.lon)
+    coastline = OSM.OSM_to_MultiLineString(
+        sea_layer, tile.lat, tile.lon, unwrap_longitudes=True
+    )
     if not coastline.is_empty:
         # 1) encoding the coastline
         UI.vprint(1, "    * Encoding coastline.")
@@ -623,38 +678,21 @@ def include_water(vector_map, tile):
 
     UI.vprint(0, "-> Dealing with inland water")
     water_layer = OSM.OSM_layer()
-    custom_water = FNAMES.custom_water(tile.lat, tile.lon)
-    custom_water_dir = FNAMES.custom_water_dir(tile.lat, tile.lon)
-    if os.path.isfile(custom_water):
-        UI.vprint(1, "    * User defined custom water data detected.")
-        if not water_layer.update_dicosm(
-            custom_water, input_tags=None, target_tags=None
-        ):
-            UI.exit_message_and_bottom_line("ERROR: Could not read custom water data.")
-            return 0
-    elif os.path.isdir(custom_water_dir):
-        UI.vprint(
-            1, "    * User defined custom water data detected (multiple files)."
+    custom_source = _include_custom_osm(
+        water_layer,
+        FNAMES.custom_water(tile.lat, tile.lon),
+        FNAMES.custom_water_dir(tile.lat, tile.lon),
+    )
+    if custom_source is False:
+        UI.exit_message_and_bottom_line(
+            UI.ui_text(
+                "ERROR: Could not load custom water data.",
+                "エラー: カスタム水域データを読み込めませんでした。",
+            )
         )
-        has_custom_files = False
-        for osm_file in sorted(os.listdir(custom_water_dir), key=stable_id_key):
-            UI.vprint(2, "      ", osm_file)
-            if not water_layer.update_dicosm(
-                os.path.join(custom_water_dir, osm_file),
-                input_tags=None,
-                target_tags=None,
-            ):
-                UI.exit_message_and_bottom_line(
-                    "ERROR: Could not read custom water data:", osm_file
-                )
-                return 0
-            has_custom_files = True
-        if has_custom_files:
-            if not water_layer.write_to_file(custom_water):
-                UI.exit_message_and_bottom_line(
-                    "ERROR: Could not update custom water cache."
-                )
-                return 0
+        return 0
+    if custom_source:
+        UI.vprint(1, "    * User defined custom water data detected.")
     else:
         queries = [
             'rel["natural"="water"]',
@@ -865,7 +903,7 @@ def include_patches(vector_map, tile):
         except:
             UI.vprint(1, "     Error in treating", pfile_name, ", skipped.")
             continue
-        patches_list.append(pfile_name[:-10])
+        geometry_count = len(patches_geoms)
         dw = patch_layer.dicosmw
         dn = patch_layer.dicosmn
         df = patch_layer.dicosmfirst
@@ -1003,7 +1041,6 @@ def include_patches(vector_map, tile):
                 try:
                     pol = geometry.Polygon(way)
                     if pol.is_valid and pol.area:
-                        patches_geoms.append(pol)
                         vector_map.insert_way(
                             numpy.hstack([way, alti_way]),
                             "INTERP_ALT",
@@ -1023,6 +1060,7 @@ def include_patches(vector_map, tile):
                                     id1,
                                     vector_map.dico_attributes["DUMMY"],
                                 )
+                        patches_geoms.append(pol)
                     else:
                         UI.vprint(2, "     Skipping invalid patch polygon.")
                 except:
@@ -1031,11 +1069,13 @@ def include_patches(vector_map, tile):
                 vector_map.insert_way(
                     numpy.hstack([way, alti_way]), "DUMMY", check=True
                 )
+        if len(patches_geoms) > geometry_count:
+            patches_list.append(pfile_name[:-10])
     for pdir_name in sorted(os.listdir(patch_dir), key=stable_id_key):
         if not os.path.isdir(os.path.join(patch_dir, pdir_name)):
             continue
         UI.vprint(1, "   Including OBJ8 objects from", pdir_name)
-        patches_list.append(pdir_name)
+        geometry_count = len(patches_geoms)
         for pfile_name in sorted(
             os.listdir(os.path.join(patch_dir, pdir_name)), key=stable_id_key
         ):
@@ -1083,8 +1123,10 @@ def include_patches(vector_map, tile):
                 vector_map,
                 tile,
             )
-            if not obj8_area.is_empty:
+            if not obj8_area.is_empty and obj8_area.is_valid:
                 patches_geoms.append(obj8_area)
+        if len(patches_geoms) > geometry_count:
+            patches_list.append(pdir_name)
     if not patches_geoms:
         patches_area = geometry.MultiPolygon()
     else:

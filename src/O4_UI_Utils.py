@@ -3,6 +3,7 @@ import sys
 import time
 import subprocess
 import locale
+from O4_File_Names import Ortho4XP_dir
 
 def is_dark_mode():
     if sys.platform != "darwin": return False
@@ -21,7 +22,6 @@ ACCENT_BG = "#1a1a1a" if is_dark else "dark green"
 BTN_BG = "#3a3a3a" if is_dark else "light green"
 
 
-Ortho4XP_dir = ".." if getattr(sys, "frozen", False) else "."
 verbosity = 1
 red_flag = False
 is_working = False

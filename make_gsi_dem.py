@@ -154,7 +154,7 @@ def main(argv=None):
 
     def request_cancel(signum, frame):
         del signum, frame
-        print("Cancellation requested; waiting for the current archive...", flush=True)
+        print("Cancellation requested.", flush=True)
         cancel_event.set()
 
     signal.signal(signal.SIGINT, request_cancel)
@@ -226,6 +226,13 @@ def main(argv=None):
             print(f"Manifest: {result.manifest}")
         if result.recommended_custom_dem:
             print(f"custom_dem: {result.recommended_custom_dem}")
+        elif not result.cancelled and not args.make_vrt and any(
+            output.lower().endswith(".tif") for output in result.outputs
+        ):
+            print(
+                "For custom_dem, rebuild with --make-vrt to create a tile-aligned VRT.",
+                file=sys.stderr,
+            )
         for failure in result.failures:
             print(f"ERROR: {failure}", file=sys.stderr)
         if result.cancelled:

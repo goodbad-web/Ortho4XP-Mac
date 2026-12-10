@@ -1,6 +1,11 @@
 import requests
 import random
+import threading
 import time
+from contextlib import contextmanager
+
+import O4_UI_Utils as UI
+
 user_agent_generic="Mozilla/5.0 (X11; Linux x86_64; rv:52.0) Gecko/20100101 Firefox/52.0"
 # In case of providers whose request do not follow a regular pattern, you can use code here to form it
 
@@ -48,50 +53,94 @@ def get_DK_ticket():
                 ssl_module.DEFAULT_CIPHERS = previous_ciphers
     return DK_ticket
 
+
+_credential_request_timeout = 10
+_credential_wait_timeout = 30
+
+
+def _check_credential_cancelled(provider):
+    if UI.is_cancel_requested():
+        raise InterruptedError(UI.ui_text(
+            f"{provider} credential request cancelled.",
+            f"{provider} の認証情報取得がキャンセルされました。",
+        ))
+
+
+@contextmanager
+def _credential_lock(lock, provider):
+    deadline = time.monotonic() + _credential_wait_timeout
+    while True:
+        _check_credential_cancelled(provider)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(UI.ui_text(
+                f"Timed out waiting for {provider} credentials.",
+                f"{provider} の認証情報の待機がタイムアウトしました。",
+            ))
+        if lock.acquire(timeout=min(0.1, remaining)):
+            break
+    try:
+        _check_credential_cancelled(provider)
+        yield
+        _check_credential_cancelled(provider)
+    finally:
+        lock.release()
+
+
 # Germany DOP40
 DOP40_time=time.time()
 DOP40_cookie=None
+_dop40_lock = threading.Lock()
 def get_DOP40_cookie():
     global DOP40_time, DOP40_cookie
-    while DOP40_cookie=="loading":
-        print("    Waiting for DOP40 cookie to be updated.")
-        time.sleep(3)
-    if (not DOP40_cookie) or (time.time()-DOP40_time)>=3600:
-        DOP40_cookie="loading"
-        DOP40_cookie=requests.Session().get('https://sg.geodatenzentrum.de/web_bkg_webmap/lib/bkgwebmap-0.12.4.all.min.js?bkg_appid=4cc455dc-a595-bbcf-0d00-c1d81caab5c3').headers['Set-Cookie'].split(';')[0]
-        DOP40_time=time.time()
-    return DOP40_cookie
+    with _credential_lock(_dop40_lock, "DOP40"):
+        if not DOP40_cookie or time.time() - DOP40_time >= 3600:
+            DOP40_cookie = None
+            with requests.Session() as session:
+                response = session.get(
+                    'https://sg.geodatenzentrum.de/web_bkg_webmap/lib/bkgwebmap-0.12.4.all.min.js?bkg_appid=4cc455dc-a595-bbcf-0d00-c1d81caab5c3',
+                    timeout=_credential_request_timeout,
+                )
+                response.raise_for_status()
+                DOP40_cookie = response.headers['Set-Cookie'].split(';')[0]
+            DOP40_time = time.time()
+        return DOP40_cookie
 
 # NorgeIbilder
 NIB_time=time.time()
 NIB_token=None
+_nib_lock = threading.Lock()
 def get_NIB_token():
     global NIB_time, NIB_token
-    while NIB_token=="loading":
-        print("    Waiting for NIB token to be updated.")
-        time.sleep(3)
-    if (not NIB_token) or (time.time()-NIB_time)>=3600:
-        NIB_token="loading"
-        NIB_token=str(requests.get('https://www.norgeibilder.no').content).split('nibToken')[1].split("'")[1][:-1]
-        NIB_time=time.time()
-    return NIB_token
+    with _credential_lock(_nib_lock, "NIB"):
+        if not NIB_token or time.time() - NIB_time >= 3600:
+            NIB_token = None
+            response = requests.get(
+                'https://www.norgeibilder.no', timeout=_credential_request_timeout
+            )
+            response.raise_for_status()
+            NIB_token = str(response.content).split('nibToken')[1].split("'")[1][:-1]
+            NIB_time = time.time()
+        return NIB_token
         
 # Here
 Here_time=time.time()
 Here_value=None
+_here_lock = threading.Lock()
 def get_Here_value():
     global Here_time, Here_value
-    while Here_value=="loading":
-        print("    Waiting for Here value to be updated.")
-        time.sleep(3)
-    if (not Here_value) or (time.time()-Here_time)>=10000:
-        Here_value="loading"
-        js_path=str(requests.get('https://wego.here.com').content).split('<script defer="defer" src="')[1][:100].split('"')[0]
-        print("js_path: "+js_path)
-        Here_value=str(requests.get('https://wego.here.com'+js_path).content).split('APP_KEY:"')[1][:100].split('"')[0]
-        print("Here_value: "+Here_value)
-        Here_time=time.time()
-    return Here_value
+    with _credential_lock(_here_lock, "Here"):
+        if not Here_value or time.time() - Here_time >= 10000:
+            Here_value = None
+            response = requests.get('https://wego.here.com', timeout=_credential_request_timeout)
+            response.raise_for_status()
+            js_path = str(response.content).split('<script defer="defer" src="')[1][:100].split('"')[0]
+            _check_credential_cancelled("Here")
+            response = requests.get('https://wego.here.com' + js_path, timeout=_credential_request_timeout)
+            response.raise_for_status()
+            Here_value = str(response.content).split('APP_KEY:"')[1][:100].split('"')[0]
+            Here_time = time.time()
+        return Here_value
 
 ############################################################################################################
 

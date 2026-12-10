@@ -51,10 +51,16 @@ class parallel_worker(threading.Thread):
 ################################################################################
 def parallel_launch(task, queue, nbr_workers, progress=None):
     workers = []
-    for _ in range(nbr_workers):
-        worker = parallel_worker(task, queue, progress)
-        worker.start()
-        workers.append(worker)
+    try:
+        for _ in range(nbr_workers):
+            worker = parallel_worker(task, queue, progress)
+            worker.start()
+            workers.append(worker)
+    except Exception:
+        for _ in workers:
+            queue.put("quit")
+        parallel_join(workers)
+        raise
     return workers
 
 ################################################################################
@@ -101,11 +107,20 @@ class ReusableMultiprocessingPool:
             initializer=init_func,
             initargs=initargs,
         )
+        # Pool replaces dead children automatically but cannot recover their
+        # in-flight tasks. Keep the original handles to detect that loss.
+        self._workers = tuple(self._pool._pool)
+        self._run_lock = threading.Lock()
         self._closed = False
 
     def run(self, task, arg_list, progress=None):
         if not arg_list:
             return 1
+        # Streaming GPU fallback can call this pool from a second route.
+        with self._run_lock:
+            return self._run(task, arg_list, progress)
+
+    def _run(self, task, arg_list, progress):
         if self._closed:
             raise RuntimeError("reusable multiprocessing pool is closed")
         done = 0
@@ -113,9 +128,34 @@ class ReusableMultiprocessingPool:
         total = len(arg_list)
         log_step = max(1, total // 10)
         try:
-            for res in self._pool.imap_unordered(
+            if UI.is_cancel_requested():
+                self.terminate()
+                return 0
+            results = self._pool.imap_unordered(
                 task_wrapper, [(task, args) for args in arg_list]
-            ):
+            )
+            while done < total:
+                if UI.is_cancel_requested():
+                    self.terminate()
+                    break
+                dead = next(
+                    (worker for worker in self._workers if worker.exitcode is not None),
+                    None,
+                )
+                if dead is not None:
+                    UI.vprint(
+                        0,
+                        UI.ui_text(
+                            "ERROR: DDS CPU worker exited with code {}.".format(dead.exitcode),
+                            "エラー: DDS CPUワーカーが終了コード {} で停止しました。".format(dead.exitcode),
+                        ),
+                    )
+                    self.terminate()
+                    break
+                try:
+                    res = results.next(timeout=0.2)
+                except multiprocessing.TimeoutError:
+                    continue
                 done += 1
                 if res:
                     success += 1
@@ -128,9 +168,6 @@ class ReusableMultiprocessingPool:
                     )
                 if done % log_step == 0 or done == total:
                     UI.vprint(1, f"   ... {done}/{total} ({int(100 * done / total)}%)")
-                if UI.is_cancel_requested():
-                    self.terminate()
-                    break
         except Exception as e:
             UI.vprint(1, f"Pool execution error: {e}")
             self.terminate()
@@ -168,6 +205,8 @@ def multiprocessing_pool(task, arg_list, nbr_workers, progress=None, init_func=N
     # scheduler while sharing the same implementation and spawn semantics.
     if not arg_list:
         return 1
+    if UI.is_cancel_requested():
+        return 0
     with ReusableMultiprocessingPool(
         nbr_workers,
         init_func=init_func,

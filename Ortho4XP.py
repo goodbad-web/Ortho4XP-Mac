@@ -8,7 +8,7 @@ try:
     resource.setrlimit(resource.RLIMIT_NOFILE, (min(4096, hard), hard))
 except:
     pass
-Ortho4XP_dir='..' if getattr(sys,'frozen',False) else '.'
+Ortho4XP_dir='..' if getattr(sys,'frozen',False) else os.path.dirname(os.path.realpath(__file__))
 sys.path.append(os.path.join(Ortho4XP_dir,'src'))
 
 import O4_File_Names as FNAMES
@@ -21,6 +21,7 @@ import O4_Tile_Utils as TILE
 import O4_GUI_Utils as GUI
 import O4_UI_Utils as UI
 import O4_OSM_Utils as OSM
+import O4_RAMDisk_Utils
 import O4_Config_Utils as CFG  # CFG imported last because it can modify other modules variables
 
 
@@ -38,18 +39,8 @@ def _continuous_build_exit_code(result, cancelled=False):
         return 0
     return 1
 
-if __name__ == '__main__':
-    if not os.path.isdir(FNAMES.Utils_dir):
-        print("Missing ",FNAMES.Utils_dir,"directory, check your install. Exiting.")
-        sys.exit(1)
-    import signal
-    def sig_handler(signum, frame):
-        print(f"\n[Ortho4XP] Caught termination signal ({signum}). Exiting cleanly...")
-        sys.exit(130)
-    signal.signal(signal.SIGINT, sig_handler)
-    signal.signal(signal.SIGTERM, sig_handler)
-        
-    import O4_RAMDisk_Utils
+
+def _run():
     use_ram_disk = False
     ram_disk_requested = getattr(CFG.UI, "use_ram_disk", False)
     use_ram_disk_for_orthophotos = getattr(
@@ -108,6 +99,8 @@ if __name__ == '__main__':
         IMG.initialize_combined_providers_dict()
         if len(sys.argv)==1: # switch to the graphical interface
             Ortho4XP = GUI.Ortho4XP_GUI()
+            if sys.platform == "darwin":
+                Ortho4XP.protocol("WM_DELETE_WINDOW", Ortho4XP.exit_prg)
     
             Ortho4XP.mainloop()	    
             print("Bon vol!")
@@ -125,7 +118,7 @@ if __name__ == '__main__':
             if len(sys.argv)==3:
                 try:
                     tile=CFG.Tile(lat,lon,'')
-                    if not tile.read_from_config():
+                    if not tile.read_from_config(strict=True):
                         print("ERROR: could not initialize tile config.")
                         sys.exit(1)
                     known_providers = set(IMG.providers_dict).union(IMG.combined_providers_dict)
@@ -189,5 +182,27 @@ if __name__ == '__main__':
                     )
                 )
                 sys.exit(1)
- 
-        
+
+
+if __name__ == '__main__':
+    if not os.path.isdir(FNAMES.Utils_dir):
+        print("Missing ",FNAMES.Utils_dir,"directory, check your install. Exiting.")
+        sys.exit(1)
+    import signal
+    def sig_handler(signum, frame):
+        print(f"\n[Ortho4XP] Caught termination signal ({signum}). Exiting cleanly...")
+        sys.exit(130)
+    signal.signal(signal.SIGINT, sig_handler)
+    signal.signal(signal.SIGTERM, sig_handler)
+
+    try:
+        with O4_RAMDisk_Utils.build_storage_guard():
+            _run()
+    except O4_RAMDisk_Utils.RamDiskError as error:
+        print(
+            UI.ui_text(
+                f"[Ortho4XP] RAM disk storage error: {error}",
+                f"[Ortho4XP] RAMディスクのストレージエラー: {error}",
+            )
+        )
+        sys.exit(1)

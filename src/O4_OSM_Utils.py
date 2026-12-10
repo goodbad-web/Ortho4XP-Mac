@@ -9,12 +9,13 @@ import math
 import threading
 import errno
 import tempfile
+from queue import Empty, Queue
 from contextlib import contextmanager
 import tkinter as tk
 from email.utils import parsedate_to_datetime
 import requests
 import numpy
-from shapely import geometry, ops
+from shapely import geometry, make_valid, ops
 from xml.etree import ElementTree
 from xml.sax.saxutils import quoteattr
 import O4_UI_Utils as UI
@@ -48,6 +49,7 @@ VALID_DATA = "VALID_DATA"
 VALID_EMPTY = "VALID_EMPTY"
 FAILED = "FAILED"
 max_osm_tentatives = 3
+_OVERPASS_REQUEST_SECONDS = 310
 
 # Regional public Overpass instances must not be treated as global fallbacks.
 # The polygons are deliberately inset from the country borders.  A bbox which
@@ -224,7 +226,7 @@ class _OverpassRequestCoordinator:
 
     def _read_state(self):
         if not os.path.isfile(self.state_path):
-            return 0.0, None
+            return 0.0, None, {}
         try:
             with open(self.state_path, "r", encoding="utf-8") as stream:
                 state = json.load(stream)
@@ -238,11 +240,17 @@ class _OverpassRequestCoordinator:
             cooldown_until = float(state["cooldown_until"])
             if cooldown_until < 0 or not math.isfinite(cooldown_until):
                 raise ValueError("negative cooldown")
-            return cooldown_until, state["reason"]
-        except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
-            return None, "invalid-state"
+            servers = {
+                code: float(deadline)
+                for code, deadline in state.get("servers", {}).items()
+            }
+            if any(not math.isfinite(deadline) or deadline < 0 for deadline in servers.values()):
+                raise ValueError("invalid server cooldown")
+            return cooldown_until, state["reason"], servers
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            return None, "invalid-state", {}
 
-    def _write_state(self, cooldown_until, reason):
+    def _write_state(self, cooldown_until, reason, servers=None):
         state_dir = os.path.dirname(os.path.abspath(self.state_path))
         os.makedirs(state_dir, exist_ok=True)
         temporary_path = "{}.tmp.{}.{}".format(
@@ -253,6 +261,8 @@ class _OverpassRequestCoordinator:
             "reason": str(reason or "backoff"),
             "updated_at": self._now(),
         }
+        if servers:
+            payload["servers"] = servers
         try:
             with open(temporary_path, "w", encoding="utf-8") as stream:
                 json.dump(payload, stream, sort_keys=True)
@@ -264,13 +274,18 @@ class _OverpassRequestCoordinator:
             except OSError:
                 pass
 
-    def _set_cooldown_unlocked(self, seconds, reason):
+    def _set_cooldown_unlocked(self, seconds, reason, server_code=None):
         seconds = max(0.0, float(seconds))
         now = self._now()
-        current, _ = self._read_state()
+        current, previous_reason, servers = self._read_state()
         if current is None:
             current = now + self.invalid_state_cooldown
-        self._write_state(max(current, now + seconds), reason)
+        servers = {code: deadline for code, deadline in servers.items() if deadline > now}
+        if server_code is None:
+            self._write_state(max(current, now + seconds), reason, servers)
+        else:
+            servers[server_code] = max(servers.get(server_code, 0.0), now + seconds)
+            self._write_state(current, previous_reason or reason, servers)
 
     @contextmanager
     def _lock_only(self, cancel_check=None):
@@ -318,12 +333,12 @@ class _OverpassRequestCoordinator:
         with self._lock_only():
             self._set_cooldown_unlocked(seconds, reason)
 
-    def set_cooldown_locked(self, seconds, reason):
+    def set_cooldown_locked(self, seconds, reason, server_code=None):
         """Extend cooldown while the caller owns ``slot``."""
-        self._set_cooldown_unlocked(seconds, reason)
+        self._set_cooldown_unlocked(seconds, reason, server_code)
 
     @contextmanager
-    def slot(self, cancel_check=None):
+    def slot(self, cancel_check=None, server_code=None):
         """Yield one exclusive Overpass HTTP request slot."""
         cancel_check = cancel_check or UI.is_cancel_requested
         self._acquire_thread_lock(cancel_check)
@@ -351,13 +366,14 @@ class _OverpassRequestCoordinator:
                             self.poll_seconds, cancel_check
                         )
                         continue
-                    cooldown_until, reason = self._read_state()
+                    cooldown_until, reason, servers = self._read_state()
                     now = self._now()
                     if cooldown_until is None:
                         # A malformed state is treated as a rate-limit signal,
                         # not as permission to send immediately.
                         cooldown_until = now + self.invalid_state_cooldown
                         self._write_state(cooldown_until, reason)
+                    cooldown_until = max(cooldown_until, servers.get(server_code, 0.0))
                     if cooldown_until > now:
                         self._unlock(handle)
                         handle.close()
@@ -2495,12 +2511,85 @@ def _inspect_osm_response(content):
     if any(child.tag.rsplit("}", 1)[-1].lower() == "remark" for child in root):
         return None, "server remark indicates incomplete/error response", None
     counts = {"node": 0, "way": 0, "relation": 0}
+    ids = {tag: set() for tag in counts}
+    relations = []
     for child in root:
         tag = child.tag.rsplit("}", 1)[-1].lower()
         if tag in counts:
             counts[tag] += 1
+            if tag != "way" or child.find("nd") is not None:
+                ids[tag].add(child.get("id"))
+        if tag == "relation":
+            relations.append(child)
+    for relation in relations:
+        is_multipolygon = relation.find("tag[@k='type'][@v='multipolygon']") is not None
+        for member in relation.findall("member"):
+            member_type = member.get("type")
+            if not is_multipolygon and not (
+                member_type == "way" and member.get("role") in ("inner", "outer")
+            ):
+                continue
+            ref = member.get("ref")
+            if not ref or ref not in ids.get(member_type, ()):
+                return None, (
+                    f"incomplete relation {relation.get('id')}: "
+                    f"missing {member_type} member {ref}"
+                ), None
     total = sum(counts.values())
     return (VALID_EMPTY if total == 0 else VALID_DATA), None, counts
+
+
+def _fetch_overpass_response(url, query, headers):
+    """Read a streamed response with a deadline independent of read timeouts."""
+    result = Queue(maxsize=1)
+    stop = threading.Event()
+    deadline = time.monotonic() + _OVERPASS_REQUEST_SECONDS
+
+    def fetch():
+        try:
+            with requests.Session() as session:
+                with session.post(
+                    url,
+                    data={"data": query},
+                    timeout=(10, _OVERPASS_REQUEST_SECONDS),
+                    headers=headers,
+                    stream=True,
+                ) as response:
+                    status = response.status_code
+                    retry_after = _retry_after_seconds(response)
+                    content = bytearray()
+                    if status == 200:
+                        for chunk in response.iter_content(chunk_size=65536):
+                            if stop.is_set() or time.monotonic() >= deadline:
+                                return
+                            content.extend(chunk)
+            result.put((status, retry_after, bytes(content)))
+        except Exception as error:
+            result.put(error)
+
+    # A blocking header read or trickling partial chunk must not delay the
+    # caller's cancellation. The worker owns and closes its HTTP connection.
+    threading.Thread(target=fetch, daemon=True).start()
+    try:
+        while True:
+            if UI.is_cancel_requested():
+                raise _OverpassRequestCancelled()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise requests.exceptions.Timeout("Overpass response deadline exceeded")
+            try:
+                outcome = result.get(timeout=min(remaining, 0.25))
+            except Empty:
+                continue
+            if isinstance(outcome, Exception):
+                raise outcome
+            if UI.is_cancel_requested():
+                raise _OverpassRequestCancelled()
+            if time.monotonic() >= deadline:
+                raise requests.exceptions.Timeout("Overpass response deadline exceeded")
+            return outcome
+    finally:
+        stop.set()
 
 
 def get_overpass_data(query, bbox, server_code=None, return_metadata=False):
@@ -2522,7 +2611,6 @@ def get_overpass_data(query, bbox, server_code=None, return_metadata=False):
         overpass_query = "".join([x + str(bbox) + ";" for x in clean_query])
     full_query = "[timeout:300];(" + overpass_query + ");(._;>>;);out meta;"
     headers = {"User-Agent": "Ortho4XP"}
-    session = requests.Session()
     query_label = _overpass_query_label(query)
     attempts = []
 
@@ -2557,14 +2645,13 @@ def get_overpass_data(query, bbox, server_code=None, return_metadata=False):
             counts = None
             try:
                 # POST keeps large vector queries out of URL length limits.
-                with _overpass_request_coordinator.slot() as request_slot:
+                with _overpass_request_coordinator.slot(server_code=true_server_code) as request_slot:
                     try:
-                        response = session.post(
-                            base_url,
-                            data={"data": full_query},
-                            timeout=310,
-                            headers=headers,
+                        status_code, retry_after, content = _fetch_overpass_response(
+                            base_url, full_query, headers
                         )
+                    except _OverpassRequestCancelled:
+                        raise
                     except requests.RequestException:
                         failure_delay = next_generic_backoff()
                         request_slot.set_cooldown_locked(
@@ -2578,10 +2665,7 @@ def get_overpass_data(query, bbox, server_code=None, return_metadata=False):
                         )
                         raise
 
-                    status_code = getattr(response, "status_code", None)
                     UI.vprint(3, "OSM response status :", status_code)
-                    content = response.content or b""
-                    retry_after = _retry_after_seconds(response)
                     if status_code in (406, 429):
                         retry_statuses.append(status_code)
                         failure_delay = (
@@ -2590,6 +2674,12 @@ def get_overpass_data(query, bbox, server_code=None, return_metadata=False):
                         retry_after_values.append(failure_delay)
                         request_slot.set_cooldown_locked(
                             failure_delay, str(status_code)
+                        )
+                    elif status_code == 503 and retry_after is not None:
+                        failure_delay = retry_after
+                        retry_after_values.append(failure_delay)
+                        request_slot.set_cooldown_locked(
+                            failure_delay, "503", server_code=true_server_code
                         )
                     elif status_code != 200:
                         failure_delay = next_generic_backoff()
@@ -2669,11 +2759,6 @@ def get_overpass_data(query, bbox, server_code=None, return_metadata=False):
                     "cooldown=",
                     failure_delay,
                 )
-                if status_code != 200:
-                    try:
-                        UI.vprint(2, "        Server message:", response.text[:200])
-                    except Exception:
-                        pass
             except _OverpassRequestCancelled:
                 attempts.append(
                     {
@@ -2798,7 +2883,7 @@ def get_overpass_data(query, bbox, server_code=None, return_metadata=False):
 
 ################################################################################
 def OSM_to_MultiLineString(
-    osm_layer, lat, lon, tags_for_exclusion=None, filter=None
+    osm_layer, lat, lon, tags_for_exclusion=None, filter=None, *, unwrap_longitudes=False
 ):
     if tags_for_exclusion is None:
         tags_for_exclusion = set()
@@ -2820,17 +2905,17 @@ def OSM_to_MultiLineString(
         ):
             done += 1
             continue
-        way = numpy.round(
-            numpy.array(
-                [
-                    osm_layer.dicosmn[nodeid]
-                    for nodeid in osm_layer.dicosmw[wayid]
-                ],
-                dtype=numpy.float64,
-            )
-            - numpy.array([[lon, lat]], dtype=numpy.float64),
-            7,
+        way = numpy.array(
+            [osm_layer.dicosmn[nodeid] for nodeid in osm_layer.dicosmw[wayid]],
+            dtype=numpy.float64,
         )
+        way -= (lon, lat)
+        if len(way) and (unwrap_longitudes or lon in (-180, 179)):
+            # Anchor the first point near the tile, then keep each segment
+            # continuous across the antimeridian.
+            way[:, 0] = numpy.unwrap(way[:, 0], period=360)
+            way[:, 0] -= 360 * numpy.floor((way[0, 0] + 180) / 360)
+        way = numpy.round(way, 7)
         if filter and not filter(way, filtered_segs):
             try:
                 multiline_reject.append(geometry.LineString(way))
@@ -2938,7 +3023,7 @@ def OSM_to_MultiPolygon(osm_layer, lat, lon, filter=None):
                 for nodelist in osm_layer.dicosmr[relid]["inner"]
             ]
             multiin = ops.unary_union(
-                [geom for geom in multiin if geom.is_valid]
+                [geom if geom.is_valid else make_valid(geom) for geom in multiin]
             )
         except Exception as e:
             UI.logprint(e)

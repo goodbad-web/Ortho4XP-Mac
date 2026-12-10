@@ -21,9 +21,11 @@ from O4_Recut_Water import recut_water_tris
 def compute_depth_ratio_bounds_from_masks(
         nbr_nodes, node_coords, node_types, tile):
 
-    water_nodes = [n for n in range(nbr_nodes) if (node_types[n] & 4 != 0)]
-
     node_bathy = 255 * numpy.ones(nbr_nodes, dtype = numpy.uint8)
+    if not tile.distance_masks_too:
+        return node_bathy
+
+    water_nodes = [n for n in range(nbr_nodes) if (node_types[n] & 4 != 0)]
 
     # Key is texture attribute at mask_zl
     # Value is an array of vertex integers

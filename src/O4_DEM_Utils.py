@@ -86,6 +86,7 @@ available_sources = (
 
 global_sources = ("View", "SRTM", "ALOS")
 DEM_MEMORY_FRACTION = 0.8
+NEAREST_FILL_CELL_LIMIT = 100000
 
 
 class DEMError(RuntimeError):
@@ -110,10 +111,11 @@ def _raster_memory_estimate(
     cells = int(width) * int(height)
     float_bytes = cells * numpy.dtype(numpy.float32).itemsize
     mask_bytes = cells
-    scale_bytes = float_bytes if scale != 1.0 or offset != 0.0 else 0
-    fill_bytes = 4 * float_bytes if fill_nodata else 0
+    # Scaling is in-place. The legacy fill holds four shifted rasters and
+    # one working raster in addition to the original.
+    fill_bytes = 5 * float_bytes if fill_nodata else 0
     source_bytes = cells * int(raw_bytes_per_cell)
-    return source_bytes + float_bytes + mask_bytes + scale_bytes + fill_bytes
+    return source_bytes + float_bytes + mask_bytes + fill_bytes
 
 
 def _check_raster_memory(
@@ -124,6 +126,7 @@ def _check_raster_memory(
     fill_nodata,
     file_name,
     raw_bytes_per_cell=0,
+    extra_bytes=0,
 ):
     physical = _physical_memory_bytes()
     if not physical:
@@ -135,14 +138,18 @@ def _check_raster_memory(
         offset,
         fill_nodata,
         raw_bytes_per_cell=raw_bytes_per_cell,
-    )
+    ) + extra_bytes
     limit = int(physical * DEM_MEMORY_FRACTION)
     if estimated > limit:
+        guidance = (
+            "Reduce the bbox, use 5m/10m input, or disable NoData filling."
+            if fill_nodata else "Reduce the bbox or use 5m/10m input."
+        )
         raise DEMError(
             "DEM raster is too large for the configured memory budget: "
             f"estimated={estimated / 1024**3:.1f} GiB, "
             f"limit={limit / 1024**3:.1f} GiB, file={file_name}. "
-            "Reduce the bbox, use 5m/10m input, or disable NoData filling."
+            + guidance
         )
 
 
@@ -320,7 +327,11 @@ def _is_gsi_dem_path(file_name):
         return True
     if "_gsi_" in lower_name or lower_name == "gsi_dem.vrt":
         return True
-    return (path.parent / "gsi_dem_manifest.json").is_file()
+    return (path.parent / "gsi_dem_manifest.json").is_file() or (
+        path.suffix.lower() == ".hgt"
+        and path.parent.name == "hgt"
+        and (path.parent.parent / "gsi_dem_manifest.json").is_file()
+    )
 
 
 def _manifest_result_date(result):
@@ -480,21 +491,17 @@ class DEM:
         else:
             self.alt = self.alt_nostrict
             self.alt_vec = self.alt_vec_nostrict
-        self._preserve_nodata = False
+        self._strict_custom = False
+        self._mesh_ready = False
+        self._mesh_fill_nodata = fill_nodata
+        self._original_nodata = None
+        self._source_files = {}
         self.load_data(source, info_only, fill_nodata)
         if info_only:
             return
-        if fill_nodata == "to zero":
-            self.nodata_to_zero()
-        elif fill_nodata and not self._preserve_nodata:
-            if not fill_nodata_values_with_nearest_neighbor(
-                self.alt_dem, self.nodata
-            ):
-                UI.vprint(
-                    1,
-                    "   INFO: Dataset contains too much no_data to be filled.",
-                )
-                self.nodata_to_zero()
+        # Strict sources keep their coverage until elevations are needed for a mesh.
+        if not self._strict_custom:
+            self._apply_nodata_policy()
 
         UI.vprint(
             1,
@@ -534,8 +541,19 @@ class DEM:
                 ) = build_combined_raster(
                     short_source, self.lat, self.lon, info_only
                 )
+                self._record_source_files(
+                    self._source_files,
+                    (
+                        FNAMES.elevation_data(short_source, lat, (lon + 180) % 360 - 180)
+                        for lat in range(self.lat - 1, self.lat + 2)
+                        for lon in range(self.lon - 1, self.lon + 2)
+                    ),
+                )
             else:
-                if ensure_elevation(short_source, self.lat, self.lon):
+                file_name = FNAMES.elevation_data(short_source, self.lat, self.lon)
+                exists = ensure_elevation(short_source, self.lat, self.lon)
+                self._record_source_files(self._source_files, [file_name])
+                if exists:
                     (
                         self.epsg,
                         self.x0,
@@ -547,12 +565,13 @@ class DEM:
                         self.nydem,
                         self.alt_dem,
                     ) = read_elevation_from_file(
-                        FNAMES.elevation_data(short_source, self.lat, self.lon),
+                        file_name,
                         self.lat,
                         self.lon,
                         info_only,
                         3601,
                         fill_nodata=fill_nodata,
+                        source_files=self._source_files,
                     )
                 else:
                     (
@@ -583,10 +602,11 @@ class DEM:
                 file_name, cleanup, strict_custom = _resolve_custom_dem_file(
                     source, self.lat, self.lon
                 )
+                if cleanup is not None:
+                    manifest = _manifest_path(source)
+                    if manifest is not None:
+                        self._record_source_files(self._source_files, [os.fspath(manifest)])
                 if file_name is not None:
-                    self._preserve_nodata = bool(
-                        strict_custom and str(file_name).lower().endswith(".vrt")
-                    )
                     UI.vprint(1, "   INFO: Found matching custom DEM in directory:", file_name)
                 else:
                     UI.vprint(1, "   INFO: No matching DEM found in", source, ", falling back to default.")
@@ -603,9 +623,9 @@ class DEM:
             else:
                 file_name = source
                 strict_custom = _is_gsi_dem_path(file_name)
-                self._preserve_nodata = bool(
-                    strict_custom and str(file_name).lower().endswith(".vrt")
-                )
+            self._strict_custom = bool(
+                strict_custom and file_name and _is_gsi_dem_path(file_name)
+            )
             if not file_name:
                 (
                     self.epsg,
@@ -629,6 +649,7 @@ class DEM:
                     numpy.zeros((3601, 3601), dtype=numpy.float32),
                 )
             else:
+                self._record_source_files(self._source_files, [file_name])
                 try:
                     (
                         self.epsg,
@@ -646,7 +667,8 @@ class DEM:
                         self.lon,
                         info_only,
                         strict=strict_custom,
-                        fill_nodata=fill_nodata,
+                        fill_nodata=False if self._strict_custom else fill_nodata,
+                        source_files=self._source_files,
                     )
                 finally:
                     if cleanup is not None:
@@ -661,16 +683,133 @@ class DEM:
             self.subdems[-1].alt = self.subdems[-1].alt_strict
             self.subdems[-1].alt_vec = self.subdems[-1].alt_vec_strict
 
-    def nodata_to_zero(self):
-        if (self.alt_dem == self.nodata).any():
+    def _apply_nodata_policy(self, missing=None):
+        if self._mesh_fill_nodata == "to zero":
+            self.nodata_to_zero(missing)
+        elif self._mesh_fill_nodata and not fill_nodata_values_with_nearest_neighbor(
+            self.alt_dem, self.nodata, missing=missing
+        ):
+            UI.vprint(1, "   INFO: Dataset contains too much no_data to be filled.")
+            self.nodata_to_zero(missing)
+
+    def nodata_to_zero(self, missing=None):
+        if missing is None:
+            missing = self.alt_dem == self.nodata
+        if missing.any():
             UI.vprint(1, "   INFO: Replacing nodata nodes with zero altitude.")
-            self.alt_dem[self.alt_dem == self.nodata] = 0
+            self.alt_dem[missing] = 0
         self.nodata = -32768
         return
 
+    def check_mesh_extent(self):
+        if not self._strict_custom:
+            return
+        if self.nxdem >= 2 and self.nydem >= 2:
+            half_dx = (self.x1 - self.x0) / (2 * (self.nxdem - 1))
+            half_dy = (self.y1 - self.y0) / (2 * (self.nydem - 1))
+            if (
+                self.x0 - half_dx <= 1e-7
+                and self.x1 + half_dx >= 1 - 1e-7
+                and self.y0 - half_dy <= 1e-7
+                and self.y1 + half_dy >= 1 - 1e-7
+            ):
+                return
+        raise DEMError(
+            "The selected GSI DEM does not cover the mesh tile. Use a "
+            "boundary-extended VRT (--make-vrt) with data covering the tile."
+        )
+
+    def _prepare_mesh_elevations(self):
+        if not self._strict_custom or self._mesh_ready:
+            return
+        self.check_mesh_extent()
+        verification_bytes = min(512, self.nydem) * self.nxdem
+        # The nearest-neighbour pass keeps coordinates and elevations only
+        # for missing cells below the fill limit.
+        sparse_bytes = (
+            min(self.alt_dem.size, NEAREST_FILL_CELL_LIMIT) * 128
+            if self._mesh_fill_nodata and self._mesh_fill_nodata != "to zero"
+            else 0
+        )
+        _check_raster_memory(
+            self.nxdem, self.nydem, 1.0, 0.0, False,
+            f"GSI tile {self.lat:+d}{self.lon:+d}",
+            extra_bytes=max(verification_bytes, sparse_bytes),
+        )
+        missing = self.alt_dem == self.nodata
+        if missing.any():
+            remaining = True
+            if self._mesh_fill_nodata:
+                self._apply_nodata_policy(missing)
+                remaining = any(
+                    (self.alt_dem[start : start + 512] == self.nodata).any()
+                    for start in range(0, self.nydem, 512)
+                )
+                if remaining:
+                    self.alt_dem[missing] = self.nodata
+            if remaining:
+                raise DEMError(
+                    "The selected GSI DEM still contains NoData after applying "
+                    "the mesh fill policy. Enable NoData filling or use a DEM "
+                    "with coverage across the mesh tile."
+                )
+            self._original_nodata = missing
+        self._mesh_ready = True
+
+    @staticmethod
+    def _file_stamp(filename):
+        try:
+            stat = os.stat(filename)
+        except FileNotFoundError:
+            return None
+        return {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns, "inode": stat.st_ino}
+
+    @classmethod
+    def _record_source_files(cls, stamps, paths):
+        for path in paths:
+            if path.startswith("/vsimem/"):
+                continue
+            path = os.path.realpath(path)
+            if path not in stamps:
+                stamps[path] = cls._file_stamp(path)
+
+    def raster_signature(self):
+        signature = {
+            "sources": [[path, stamp] for path, stamp in sorted(self._source_files.items())],
+            "bounds": [self.x0, self.y0, self.x1, self.y1],
+            "shape": [self.nydem, self.nxdem],
+        }
+        if self._strict_custom:
+            signature["fill_nodata"] = self._mesh_fill_nodata
+        return signature
+
     def write_to_file(self, filename):
-        self.alt_dem.astype(numpy.float32).tofile(filename)
-        return
+        self._prepare_mesh_elevations()
+        raster_temp = signature_temp = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=os.path.dirname(os.path.abspath(filename)), delete=False
+            ) as stream:
+                raster_temp = stream.name
+                self.alt_dem.astype(numpy.float32, copy=False).tofile(stream)
+            signature = {
+                "dem": self.raster_signature(),
+                "raster": self._file_stamp(raster_temp),
+            }
+            with tempfile.NamedTemporaryFile(
+                dir=os.path.dirname(os.path.abspath(filename)),
+                mode="w", encoding="utf-8", delete=False,
+            ) as stream:
+                signature_temp = stream.name
+                json.dump(signature, stream)
+            if any(self._file_stamp(path) != stamp for path, stamp in self._source_files.items()):
+                raise DEMError("Elevation source changed while building the mesh. Run Step 1 again.")
+            os.replace(signature_temp, os.fspath(filename) + ".json")
+            os.replace(raster_temp, filename)
+        finally:
+            for temp_path in (signature_temp, raster_temp):
+                if temp_path and os.path.exists(temp_path):
+                    os.unlink(temp_path)
 
     def create_normal_map(self, pixx, pixy):
         dx = numpy.zeros((self.nxdem, self.nydem))
@@ -728,10 +867,19 @@ class DEM:
                 ymin + self.lat,
                 ymax + self.lat,
             ),
-            self.alt_dem[pixy0 : pixy1 + 1, pixx0 : pixx1 + 1] >= level,
+            self._strict_samples(
+                slice(pixy0, pixy1 + 1), slice(pixx0, pixx1 + 1)
+            ) >= level,
         )
 
+    def _strict_samples(self, rows, cols):
+        values = self.alt_dem[rows, cols]
+        if self._original_nodata is None:
+            return values
+        return numpy.where(self._original_nodata[rows, cols], self.nodata, values)
+
     def alt_nostrict(self, node):
+        self._prepare_mesh_elevations()
         Nx = self.nxdem - 1
         Ny = self.nydem - 1
         x = node[0]
@@ -765,7 +913,7 @@ class DEM:
             if (
                 (x > self.x1) or (x < self.x0) or (y < self.y0) or (y > self.y1)
             )
-            else self.alt_dem[
+            else self._strict_samples(
                 int(
                     round(
                         (self.y1 - y) / (self.y1 - self.y0) * (self.nydem - 1)
@@ -776,7 +924,7 @@ class DEM:
                         (x - self.x0) / (self.x1 - self.x0) * (self.nxdem - 1)
                     )
                 ),
-            ]
+            ).item()
         )
 
     def alt_composite(self, node):
@@ -787,6 +935,7 @@ class DEM:
         return self.alt_nostrict(node)
 
     def alt_vec_nostrict(self, way):
+        self._prepare_mesh_elevations()
         Nx = self.nxdem - 1
         Ny = self.nydem - 1
         x, y = way[:, 0], way[:, 1]
@@ -829,12 +978,9 @@ class DEM:
         Nminusny = numpy.round(
             (self.y1 - y) / (self.y1 - self.y0) * (self.nydem - 1)
         ).astype(numpy.int64)
-        return numpy.array(
-            [
-                self.alt_dem[i][j] if k else self.nodata
-                for i, j, k in zip(Nminusny, nx, mask)
-            ]
-        )
+        result = numpy.full(x.shape, self.nodata, dtype=self.alt_dem.dtype)
+        result[mask] = self._strict_samples(Nminusny[mask], nx[mask])
+        return result
 
     def alt_vec_composite(self, way):
         tmp = self.alt_vec_nostrict(way)
@@ -943,6 +1089,7 @@ def read_elevation_from_file(
     base_if_error=3601,
     strict=False,
     fill_nodata=True,
+    source_files=None,
 ):
     alt_dem = None
     if file_name[-4:].lower() == ".hgt":
@@ -969,7 +1116,7 @@ def read_elevation_from_file(
                     .astype(numpy.float32)
                     .reshape((nydem, nxdem))
                 )
-            if nxdem == 1201:
+            if nxdem == 1201 and not (strict and _is_gsi_dem_path(file_name)):
                 nxdem = nydem = 3601
                 if not info_only:
                     fill_nodata_values_with_nearest_neighbor(alt_dem, nodata)
@@ -1037,6 +1184,8 @@ def read_elevation_from_file(
     elif has_gdal:
         try:
             ds = gdal.Open(file_name)
+            if source_files is not None:
+                DEM._record_source_files(source_files, ds.GetFileList() or ())
             rs = ds.GetRasterBand(1)
             raw_nodata = rs.GetNoDataValue()
             scale = rs.GetScale()
@@ -1053,16 +1202,19 @@ def read_elevation_from_file(
             )
             if not info_only:
                 alt_dem = rs.ReadAsArray(buf_type=gdal.GDT_Float32)
-                nodata_mask = (
-                    alt_dem == numpy.float32(raw_nodata)
-                    if raw_nodata is not None
-                    else numpy.zeros(alt_dem.shape, dtype=bool)
-                )
-                if scale != 1.0 or offset != 0.0:
-                    alt_dem *= scale
-                    alt_dem += offset
-                if raw_nodata is not None:
-                    alt_dem[nodata_mask] = -32768
+                for start in range(0, alt_dem.shape[0], 512):
+                    rows = alt_dem[start : start + 512]
+                    nodata_mask = numpy.isnan(rows)
+                    if raw_nodata is None:
+                        nodata_mask |= rows == -32768
+                    elif not numpy.isnan(raw_nodata):
+                        nodata_mask |= rows == numpy.float32(raw_nodata)
+                    if scale != 1.0 or offset != 0.0:
+                        rows *= scale
+                        rows += offset
+                    if strict:
+                        nodata_mask |= ~numpy.isfinite(rows)
+                    rows[nodata_mask] = -32768
             (nxdem, nydem) = (ds.RasterXSize, ds.RasterYSize)
             nodata = raw_nodata
             if raw_nodata is None:
@@ -1420,11 +1572,42 @@ def http_request(url, source, verbose=False):
         time.sleep(2 ** tentative)
 
 ################################################################################
-def fill_nodata_values_with_nearest_neighbor(alt_dem, nodata):
+def _fill_sparse_nodata(alt_dem, nodata, missing):
+    if numpy.count_nonzero(missing) >= NEAREST_FILL_CELL_LIMIT:
+        return 0
+    rows, cols = numpy.nonzero(missing)
+    height, width = alt_dem.shape
+    for _ in range(21):
+        # Update together so each pass advances one cell from a known value.
+        # Resolve equally near neighbours in a fixed order independent of elevation.
+        neighbours = numpy.stack((
+            alt_dem[numpy.maximum(rows - 1, 0), cols],
+            alt_dem[rows, numpy.maximum(cols - 1, 0)],
+            alt_dem[rows, numpy.minimum(cols + 1, width - 1)],
+            alt_dem[numpy.minimum(rows + 1, height - 1), cols],
+        ))
+        available = neighbours != nodata
+        filled = available.any(axis=0)
+        if not filled.any():
+            break
+        alt_dem[rows[filled], cols[filled]] = neighbours[
+            available[:, filled].argmax(axis=0), numpy.flatnonzero(filled)
+        ]
+        rows, cols = rows[~filled], cols[~filled]
+        if not rows.size:
+            return 1
+    UI.vprint(1, "   WARNING: Filling remaining DEM holes with zero altitude.")
+    alt_dem[rows, cols] = 0
+    return 1
+
+
+def fill_nodata_values_with_nearest_neighbor(alt_dem, nodata, missing=None):
+    if missing is not None:
+        return _fill_sparse_nodata(alt_dem, nodata, missing)
     step = 0
     while (alt_dem == nodata).any():
         if not step:
-            if numpy.sum(alt_dem == nodata) >= 100000:
+            if numpy.sum(alt_dem == nodata) >= NEAREST_FILL_CELL_LIMIT:
                 return 0
             UI.vprint(
                 2,
@@ -1523,14 +1706,20 @@ def smoothen(
         return raster
     tmp = numpy.array(raster)
     mask_array = numpy.array(mask_im, dtype=numpy.float32) / 255
+    weights = numpy.array(mask_array)
+    missing = raster == -32768
+    has_missing = missing.any()
+    if has_missing:
+        weights[missing] = 0
+        mask_array[missing] = 0
     kernel = numpy.array(range(1, 2 * (pix_width + 1)))
     kernel[pix_width + 1 :] = range(pix_width, 0, -1)
     kernel = kernel / (pix_width + 1) ** 2
-    tmp = tmp * mask_array
-    tmpw = numpy.array(mask_array)
+    tmp = tmp * weights
+    tmpw = weights
     use_gpu = getattr(UI, "use_gpu_for_dem_smoothing", False)
     resident_gpu_result = None
-    if use_gpu and ashelper_server is not None:
+    if use_gpu and not has_missing and ashelper_server is not None:
         resident_gpu_result = _resident_dem_smoothing(
             ashelper_server,
             numpy.array(raster),
@@ -1590,4 +1779,4 @@ def smoothen(
                 i / pix_width * tmp[:, -i - 1]
                 + (pix_width - i) / pix_width * raster[:, -i - 1]
             )
-    return raster * (mask_array == 0) + tmp * (mask_array != 0)
+    return numpy.where(mask_array != 0, tmp, raster)

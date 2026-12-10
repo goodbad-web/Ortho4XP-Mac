@@ -1,4 +1,5 @@
 SUPPORTED_MUXP_FILE_VERSION = 0.4
+MIN_ELEVATION_STEP = 1 / 65535
 
 MUST_BASE_VALUES = ["muxp_version", "id", "version", "area", "tile", "commands"]  # These values must be all present in muxp files
 

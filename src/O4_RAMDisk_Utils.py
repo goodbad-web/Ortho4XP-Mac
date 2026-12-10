@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 try:
@@ -25,6 +26,7 @@ RAM_SIZE_SECTORS_PER_GB = 2097152
 
 _ACTIVE_SESSION = None
 _LOCK_HANDLE = None
+_BUILD_STORAGE_GUARDED = False
 
 
 class RamDiskError(RuntimeError):
@@ -213,6 +215,22 @@ def _release_lock():
         _LOCK_HANDLE = None
 
 
+@contextmanager
+def build_storage_guard():
+    """Keep recovery, storage setup and the build under one lifecycle lock."""
+    global _BUILD_STORAGE_GUARDED
+    acquired = sys.platform == "darwin" and _LOCK_HANDLE is None
+    try:
+        if acquired:
+            _acquire_lock()
+            _BUILD_STORAGE_GUARDED = True
+        yield
+    finally:
+        if acquired:
+            _BUILD_STORAGE_GUARDED = False
+            _release_lock()
+
+
 def _write_state(session):
     state_path = _state_path()
     fd, temporary_path = tempfile.mkstemp(
@@ -263,7 +281,8 @@ def _read_state():
         "use_orthophotos",
     }
     if (
-        not required.issubset(state)
+        not isinstance(state, dict)
+        or not required.issubset(state)
         or state.get("ram_disk_path") != RAM_DISK_PATH
         or state.get("volume_name") != RAM_VOLUME_NAME
     ):
@@ -325,7 +344,12 @@ def _session_from_state(state):
 def _validate_state_paths(session):
     expected_tmp = os.path.abspath(FNAMES.Tmp_dir)
     expected_ortho = os.path.abspath(FNAMES.Imagery_dir)
-    if session.tmp_path != expected_tmp or session.ortho_path != expected_ortho:
+    if (
+        session.tmp_path != expected_tmp
+        or session.ortho_path != expected_ortho
+        or session.tmp_backup != expected_tmp + "_backup"
+        or session.ortho_backup != expected_ortho + "_backup"
+    ):
         raise RamDiskConflict(
             _ui_text(
                 "RAM disk state points outside the current project paths.",
@@ -384,7 +408,7 @@ def _validate_owned_volume(session, require_active=True):
                 "マウント済みボリューム名がOrtho4XPのRAMディスクと一致しません。",
             )
         )
-    if device_node and session.device_node and device_node != session.device_node:
+    if not session.device_node or device_node != session.device_node:
         raise RamDiskConflict(
             _ui_text(
                 "The mounted RAM device does not match the saved Ortho4XP state.",
@@ -511,14 +535,42 @@ def _copy_file_atomic(src_file, dest_file):
                 pass
 
 
+def _cache_path(root, relative="."):
+    """Resolve a cache entry without allowing symlinks in the cache tree."""
+    root = os.path.abspath(root)
+    target = os.path.abspath(os.path.join(root, relative))
+    if os.path.commonpath((root, target)) != root:
+        raise RamDiskConflict(_ui_text(
+            f"Cache path is outside {root}: {target}",
+            f"キャッシュパスが {root} の外にあります: {target}",
+        ))
+    path = target
+    while True:
+        if os.path.islink(path):
+            raise RamDiskConflict(_ui_text(
+                f"Cache path contains a symlink: {path}",
+                f"キャッシュパスにsymlinkがあります: {path}",
+            ))
+        if path == root:
+            break
+        path = os.path.dirname(path)
+    real_root = os.path.realpath(root)
+    if os.path.commonpath((real_root, os.path.realpath(target))) != real_root:
+        raise RamDiskConflict(_ui_text(
+            f"Cache path resolves outside {root}: {target}",
+            f"キャッシュパスの解決先が {root} の外にあります: {target}",
+        ))
+    return target
+
+
 def merge_directories(src_dir, dest_dir, skip_names=()):
     """Merge a directory without exposing partial destination files."""
     result = MergeResult()
-    if not src_dir or not os.path.isdir(src_dir):
+    if not src_dir or os.path.islink(src_dir) or not os.path.isdir(src_dir):
         result.failures.append(f"source directory is unavailable: {src_dir}")
         return result
     try:
-        os.makedirs(dest_dir, exist_ok=True)
+        os.makedirs(_cache_path(dest_dir), exist_ok=True)
         for root, dirs, files in os.walk(src_dir, followlinks=False):
             if os.path.abspath(root) == os.path.abspath(src_dir):
                 dirs[:] = [
@@ -527,19 +579,29 @@ def merge_directories(src_dir, dest_dir, skip_names=()):
                 ]
             else:
                 dirs[:] = [name for name in dirs if not name.endswith(".tmp")]
+            for name in dirs[:]:
+                if os.path.islink(os.path.join(root, name)):
+                    dirs.remove(name)
+                    result.failures.append(
+                        f"source directory is a symlink: {os.path.join(root, name)}"
+                    )
             rel_path = os.path.relpath(root, src_dir)
-            target_dir = os.path.join(dest_dir, rel_path) if rel_path != "." else dest_dir
-            os.makedirs(target_dir, exist_ok=True)
+            try:
+                os.makedirs(_cache_path(dest_dir, rel_path), exist_ok=True)
+            except (RamDiskError, OSError) as error:
+                result.failures.append(str(error))
+                dirs.clear()
+                continue
             for file_name in files:
                 if file_name.endswith(".tmp"):
                     result.skipped += 1
                     continue
                 src_file = os.path.join(root, file_name)
-                dest_file = os.path.join(target_dir, file_name)
                 if os.path.islink(src_file):
                     result.failures.append(f"source file is a symlink: {src_file}")
                     continue
                 try:
+                    dest_file = _cache_path(dest_dir, os.path.join(rel_path, file_name))
                     _copy_file_atomic(src_file, dest_file)
                     result.copied += 1
                 except Exception as error:
@@ -572,6 +634,7 @@ def _merge_entry(src_path, dest_path):
         result.skipped = 1
         return result
     try:
+        _cache_path(dest_path)
         _copy_file_atomic(src_path, dest_path)
         result.copied = 1
     except Exception as error:
@@ -584,7 +647,8 @@ def _merge_ram_tree_to_backup(source_dir, backup_dir, skip_names=()):
         return MergeResult()
     result = MergeResult()
     try:
-        os.makedirs(backup_dir, exist_ok=True)
+        _cache_path(source_dir)
+        os.makedirs(_cache_path(backup_dir), exist_ok=True)
         for entry in os.scandir(source_dir):
             if entry.name in skip_names:
                 result.skipped += 1
@@ -612,10 +676,10 @@ def _merge_ram_tree_to_backup(source_dir, backup_dir, skip_names=()):
 
 
 def _detach_owned_session(session):
-    if not is_ram_disk_active(session.ram_disk_path):
-        return True
     command_target = session.device_node or session.ram_disk_path
     try:
+        if not _validate_owned_volume(session):
+            return True
         subprocess.run(
             ["hdiutil", "detach", "-force", command_target],
             capture_output=True,
@@ -711,6 +775,7 @@ def mount_ram_disk(size_gb=4, use_orthophotos=False):
     if _ACTIVE_SESSION is not None:
         return True
 
+    acquired = _LOCK_HANDLE is None
     _acquire_lock()
     ram_disk_path = RAM_DISK_PATH
     tmp_path = os.path.abspath(FNAMES.Tmp_dir)
@@ -729,7 +794,8 @@ def mount_ram_disk(size_gb=4, use_orthophotos=False):
     try:
         _preflight_unmanaged_state(session)
     except BaseException:
-        _release_lock()
+        if acquired:
+            _release_lock()
         raise
     try:
         UI.vprint(
@@ -765,11 +831,16 @@ def mount_ram_disk(size_gb=4, use_orthophotos=False):
         if not is_ram_disk_active(ram_disk_path):
             raise RamDiskError("formatted RAM disk is not mounted")
         volume_uuid, detected_device = _volume_identity(_read_volume_info(ram_disk_path))
+        if detected_device != session.device_node:
+            raise RamDiskConflict(
+                _ui_text(
+                    "The mount point does not belong to the newly attached RAM device.",
+                    "マウント先が新しく接続したRAMデバイスと一致しません。",
+                )
+            )
         if not volume_uuid:
             raise RamDiskError("could not determine the mounted RAM volume UUID")
         session.volume_uuid = volume_uuid
-        if detected_device:
-            session.device_node = detected_device
         _write_state(session)
 
         os.makedirs(session.ram_ortho_path, exist_ok=True)
@@ -801,14 +872,15 @@ def mount_ram_disk(size_gb=4, use_orthophotos=False):
                 f"[RAMDisk] セットアップに失敗しました: {error}",
             ),
         )
-        _rollback_mount(session)
-        if is_ram_disk_active(session.ram_disk_path):
+        if session.volume_uuid:
+            _rollback_mount(session)
             _detach_owned_session(session)
-        if not is_ram_disk_active(session.ram_disk_path) and not any(
+        if session.volume_uuid and not is_ram_disk_active(session.ram_disk_path) and not any(
             _path_exists(path) for path in (session.tmp_backup, session.ortho_backup)
         ):
             _remove_state()
-        _release_lock()
+        if acquired:
+            _release_lock()
         if isinstance(error, (KeyboardInterrupt, SystemExit, RamDiskConflict)):
             raise
         return False
@@ -836,6 +908,11 @@ def _cleanup_session(session):
     for path, target, backup, source in path_specs:
         if path == session.ortho_path and not session.use_orthophotos:
             continue
+        if _path_exists(backup) and (os.path.islink(backup) or not os.path.isdir(backup)):
+            raise RamDiskConflict(_ui_text(
+                f"RAM restore backup is not a directory: {backup}",
+                f"RAMディスクの復元用バックアップがディレクトリではありません: {backup}",
+            ))
         if path not in session.prepared_paths:
             if os.path.islink(path) and not _expected_link(path, target):
                 raise RamDiskConflict(
@@ -993,7 +1070,8 @@ def unmount_ram_disk(use_orthophotos=False):
         return False
     if success:
         _ACTIVE_SESSION = None
-        _release_lock()
+        if not _BUILD_STORAGE_GUARDED:
+            _release_lock()
     return success
 
 
@@ -1002,6 +1080,7 @@ def recover_orphaned_symlinks():
     global _ACTIVE_SESSION
     if sys.platform != "darwin":
         return False
+    acquired = _LOCK_HANDLE is None
     _acquire_lock()
     try:
         state = _read_state()
@@ -1037,14 +1116,48 @@ def recover_orphaned_symlinks():
         )
         return True
     finally:
-        _release_lock()
+        if acquired:
+            _release_lock()
 
 
 def _owned_session_for_orthophotos():
     session = _ACTIVE_SESSION
+    if session is None and os.path.islink(FNAMES.Imagery_dir):
+        state = _read_state()
+        if state is None:
+            return None
+        session = _session_from_state(state)
+        _validate_state_paths(session)
+        owner_pid = state.get("pid")
+        if type(owner_pid) is not int or owner_pid <= 0:
+            raise RamDiskConflict(_ui_text(
+                "RAM disk state has no valid owner process.",
+                "RAMディスクの状態に有効な所有プロセスが記録されていません。",
+            ))
+        try:
+            os.kill(owner_pid, 0)
+        except OSError as error:
+            raise RamDiskConflict(_ui_text(
+                "RAM disk owner is no longer available.",
+                "RAMディスクの所有プロセスが見つかりません。",
+            )) from error
+        if (
+            session.ortho_path not in session.prepared_paths
+            or session.restoring_paths
+            or session.restored_paths
+            or session.restore_destinations
+        ):
+            raise RamDiskConflict(_ui_text(
+                "RAM disk imagery setup is incomplete or being restored.",
+                "RAMディスクの画像キャッシュは設定中または復元中です。",
+            ))
     if session is None or not session.use_orthophotos:
         return None
-    _validate_owned_volume(session, require_active=True)
+    if not _validate_owned_volume(session):
+        raise RamDiskConflict(_ui_text(
+            "The owned RAM disk is unavailable.",
+            "所有するRAMディスクを利用できません。",
+        ))
     if not _expected_link(session.ortho_path, session.ram_ortho_path):
         raise RamDiskConflict(
             _ui_text(
@@ -1073,14 +1186,13 @@ def check_and_restore_cached_image(file_path):
     except ValueError:
         return False
     rel_path = os.path.relpath(abs_file_path, session.ortho_path)
-    backup_file_path = os.path.join(session.ortho_backup, rel_path)
-    if not os.path.isfile(backup_file_path):
-        return False
-    os.makedirs(os.path.dirname(abs_file_path), exist_ok=True)
-    temporary_path = abs_file_path + f".{os.getpid()}.{uuid.uuid4().hex}.tmp"
     try:
-        shutil.copy2(backup_file_path, temporary_path)
-        os.replace(temporary_path, abs_file_path)
+        backup_file_path = _cache_path(session.ortho_backup, rel_path)
+        if not os.path.isfile(backup_file_path):
+            return False
+        _copy_file_atomic(
+            backup_file_path, _cache_path(session.ram_ortho_path, rel_path)
+        )
         UI.vprint(
             2,
             _ui_text(
@@ -1092,16 +1204,14 @@ def check_and_restore_cached_image(file_path):
     except Exception as error:
         UI.vprint(2, f"[RAMDisk] Warning: Failed to restore cached image {file_path}: {error}")
         return False
-    finally:
-        if os.path.exists(temporary_path):
-            try:
-                os.remove(temporary_path)
-            except OSError:
-                pass
 
 
 def flush_tile_imagery(lat, lon):
     """Flush all active RAM imagery entries safely after a completed tile."""
+    # Spawned workers can restore images, but a whole-tree eviction must wait
+    # for their parent to join all siblings that might still read the cache.
+    if _ACTIVE_SESSION is None:
+        return None
     try:
         session = _owned_session_for_orthophotos()
     except RamDiskError as error:
@@ -1143,7 +1253,67 @@ def remove_tile_imagery(lat, lon):
     relatives = {FNAMES.long_latlon(lat, lon), FNAMES.short_latlon(lat, lon)}
     for relative in relatives:
         for root in (session.ram_ortho_path, session.ortho_backup):
-            target = os.path.join(root, relative)
-            if os.path.isdir(target) and not os.path.islink(target):
+            target = _cache_path(root, relative)
+            if os.path.isdir(target):
                 shutil.rmtree(target)
     return True
+
+
+def imagery_cache_roots():
+    """Return the owned RAM and SSD backup roots, or an empty tuple."""
+    session = _owned_session_for_orthophotos()
+    if session is None:
+        return ()
+    return (
+        _cache_path(session.ram_disk_path, "Orthophotos"),
+        _cache_path(session.ortho_backup),
+    )
+
+
+def remove_imagery_cache_files(cache_files):
+    """Remove listed cache files and their counterparts in the owned cache.
+
+    Accept paths under Orthophotos, the RAM cache, or its SSD backup.
+    Return False when there is no active RAM imagery cache.
+    """
+    roots = imagery_cache_roots()
+    if not roots:
+        return False
+    entries = set()
+    logical_root = os.path.abspath(FNAMES.Imagery_dir)
+    for file_path in cache_files:
+        absolute = os.path.abspath(file_path)
+        for root in (logical_root, *roots):
+            if absolute != root and os.path.commonpath((root, absolute)) == root:
+                relative = os.path.relpath(absolute, root)
+                for cache_root in roots:
+                    _cache_path(cache_root, relative)
+                    entries.add((cache_root, relative))
+                break
+        else:
+            raise RamDiskConflict(_ui_text(
+                f"File is outside the owned imagery cache: {file_path}",
+                f"ファイルが管理対象の画像キャッシュ外にあります: {file_path}",
+            ))
+    for root, relative in sorted(entries):
+        try:
+            _unlink_cache_file(root, relative)
+        except FileNotFoundError:
+            pass
+    return True
+
+
+def _unlink_cache_file(root, relative):
+    # Anchor each lookup to an open directory so a concurrent symlink
+    # replacement cannot redirect the unlink outside the cache.
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    handle = os.open(root, flags)
+    *directories, filename = relative.split(os.sep)
+    try:
+        for directory in directories:
+            child = os.open(directory, flags, dir_fd=handle)
+            os.close(handle)
+            handle = child
+        os.unlink(filename, dir_fd=handle)
+    finally:
+        os.close(handle)

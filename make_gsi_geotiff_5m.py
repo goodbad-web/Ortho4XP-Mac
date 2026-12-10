@@ -52,7 +52,7 @@ MISSING_PREVIEW = Path(
 
 # Full output grid, north-up:
 # row 0 = north, col 0 = west.
-out = np.full((HEIGHT, WIDTH), np.nan, dtype=np.float32)
+out = None
 
 
 # ============================================================
@@ -495,6 +495,7 @@ def write_geotiff(path):
 
 
 def main():
+    global out
     started = time.perf_counter()
 
     print("Input :", INPUT)
@@ -503,7 +504,6 @@ def main():
         f"Grid  : {WIDTH} x {HEIGHT} pixels, "
         f"{RES_ARCSEC:.1f} arc-sec (~5 m class), EPSG:4326"
     )
-    print(f"RAM   : output array ~{out.nbytes / (1024**3):.2f} GiB")
 
     if not INPUT.exists():
         raise SystemExit(f"Input directory not found: {INPUT}")
@@ -522,6 +522,9 @@ def main():
     if not dem5a_files:
         print("WARNING: No DEM5A ZIP files found; output will be DEM10B-derived.")
 
+    out = np.full((HEIGHT, WIDTH), np.nan, dtype=np.float32)
+    print(f"RAM   : output array ~{out.nbytes / (1024**3):.2f} GiB")
+
     # Stage 1: coarse/base DEM.
     count10, errors10 = process_group(dem10_files, "DEM10B")
     grid_stats("Coverage after DEM10B:")
@@ -529,6 +532,8 @@ def main():
     # Stage 2: higher-resolution override.
     count5a, errors5a = process_group(dem5a_files, "DEM5A")
     valid_count, missing, coverage = grid_stats("Coverage after DEM5A merge:")
+    if not valid_count:
+        raise SystemExit("ERROR: No valid GSI elevation data was read for the target tile.")
 
     # Small diagnostic preview before any sea fill.
     preview_mask = np.isnan(out[::MASK_PREVIEW_STRIDE, ::MASK_PREVIEW_STRIDE])

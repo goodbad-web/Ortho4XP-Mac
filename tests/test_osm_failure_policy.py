@@ -21,12 +21,22 @@ import O4_OSM_Utils as OSM  # noqa: E402
 import O4_Tile_Utils as TILE  # noqa: E402
 
 
-class Response:
+class SessionContext:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        pass
+
+
+class Response(SessionContext):
     def __init__(self, status_code, content, headers=None):
         self.status_code = status_code
         self.content = content
         self.headers = headers or {}
-        self.text = content.decode("utf-8", errors="replace")
+
+    def iter_content(self, chunk_size):
+        yield self.content
 
 
 @pytest.fixture(autouse=True)
@@ -126,7 +136,7 @@ def test_regional_server_is_not_used_for_a_japan_bbox(monkeypatch):
     responses = iter((Response(200, b"<osm></osm>"),))
     urls = []
 
-    class Session:
+    class Session(SessionContext):
         def post(self, url, **kwargs):
             urls.append(url)
             return next(responses)
@@ -150,7 +160,7 @@ def test_regional_server_is_not_used_for_a_japan_bbox(monkeypatch):
 def test_empty_response_is_valid_only_from_a_covered_endpoint(monkeypatch):
     responses = iter((Response(200, b"<osm></osm>"),))
 
-    class Session:
+    class Session(SessionContext):
         def post(self, *args, **kwargs):
             return next(responses)
 
@@ -170,7 +180,7 @@ def test_empty_response_is_valid_only_from_a_covered_endpoint(monkeypatch):
 
 
 def test_self_closing_empty_response_is_valid(monkeypatch):
-    class Session:
+    class Session(SessionContext):
         def post(self, *args, **kwargs):
             return Response(200, b"<osm />")
 
@@ -196,7 +206,7 @@ def test_retry_after_is_preferred_for_429(monkeypatch, isolated_overpass_request
     responses = iter((Response(429, b"", {"Retry-After": "7"}), Response(200, b"<osm></osm>")))
     sleeps = isolated_overpass_request_coordinator.sleeps
 
-    class Session:
+    class Session(SessionContext):
         def post(self, *args, **kwargs):
             return next(responses)
 
@@ -227,7 +237,7 @@ def test_retry_after_is_honored_before_a_fallback_server(
     urls = []
     sleeps = isolated_overpass_request_coordinator.sleeps
 
-    class Session:
+    class Session(SessionContext):
         def post(self, url, **kwargs):
             urls.append(url)
             return next(responses)
@@ -256,7 +266,7 @@ def test_rate_limit_without_retry_after_uses_thirty_seconds(
     responses = iter((Response(status_code, b""), Response(200, b"<osm></osm>")))
     sleeps = isolated_overpass_request_coordinator.sleeps
 
-    class Session:
+    class Session(SessionContext):
         def post(self, *args, **kwargs):
             return next(responses)
 
@@ -286,7 +296,7 @@ def test_504_and_communication_error_use_round_backoff(
     )
     sleeps = isolated_overpass_request_coordinator.sleeps
 
-    class Session:
+    class Session(SessionContext):
         def post(self, *args, **kwargs):
             response = next(responses)
             if isinstance(response, Exception):
@@ -323,7 +333,7 @@ def test_malformed_200_response_is_retried_and_not_valid_data(
     )
     sleeps = isolated_overpass_request_coordinator.sleeps
 
-    class Session:
+    class Session(SessionContext):
         def post(self, *args, **kwargs):
             return next(responses)
 
@@ -1492,10 +1502,10 @@ def test_malformed_200_sets_cooldown_before_releasing_request_slot(monkeypatch):
             events.append("cooldown")
 
     class Coordinator:
-        def slot(self):
+        def slot(self, server_code=None):
             return Slot()
 
-    class Session:
+    class Session(SessionContext):
         def post(self, *args, **kwargs):
             return Response(200, b"<osm>")
 
@@ -1518,7 +1528,7 @@ def test_lock_acquisition_failure_never_starts_network_request(
 ):
     calls = []
 
-    class Session:
+    class Session(SessionContext):
         def post(self, *args, **kwargs):
             calls.append(1)
             raise AssertionError("network must not start without the gate")
@@ -1547,7 +1557,7 @@ def test_lock_acquisition_failure_never_starts_network_request(
 def test_cancelled_request_never_starts_network_request(monkeypatch):
     calls = []
 
-    class Session:
+    class Session(SessionContext):
         def post(self, *args, **kwargs):
             calls.append(1)
             raise AssertionError("cancelled request must not start network")
@@ -1580,7 +1590,7 @@ def test_real_fetch_splits_only_after_three_504_rounds_and_shares_backoff(
     )
     posted_queries = []
 
-    class Session:
+    class Session(SessionContext):
         def post(self, url, **kwargs):
             posted_queries.append(kwargs["data"]["data"])
             return next(responses)

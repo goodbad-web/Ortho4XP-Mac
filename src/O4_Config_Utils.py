@@ -1,4 +1,6 @@
+import ast
 import os
+import re
 import sys
 from math import ceil
 import tkinter as tk
@@ -619,6 +621,58 @@ legacy_cfg_aliases = {
 }
 
 
+def _unquote_config_value(value):
+    value = value.strip()
+    # Config files from version <= 1.20 can quote their values.
+    if len(value) >= 2 and value[0] in ("'", '"') and value[-1] == value[0]:
+        return value[1:-1]
+    return value
+
+
+def _literal_list(value):
+    parsed = ast.literal_eval(value)
+    if not isinstance(parsed, list):
+        raise ValueError("expected a list")
+    return parsed
+
+
+def _parse_config_value(var, value):
+    value = _unquote_config_value(value)
+    info = cfg_vars[var]
+    value_type = info["type"]
+    if value_type is bool:
+        value = value.strip().lower()
+        if value not in ("true", "false"):
+            raise ValueError("expected True or False")
+        parsed = value == "true"
+    elif value_type is list:
+        parsed = _literal_list(value)
+    else:
+        parsed = value_type(value)
+    if "values" in info and parsed not in info["values"]:
+        raise ValueError(f"expected one of {info['values']}")
+    return parsed
+
+
+def _is_legacy_zone_append(line):
+    return re.match(r"zone_list\s*\.", line) is not None
+
+
+def _legacy_zone_item(line):
+    call = ast.parse(line, mode="eval").body
+    if (
+        isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Attribute)
+        and isinstance(call.func.value, ast.Name)
+        and call.func.value.id == "zone_list"
+        and call.func.attr == "append"
+        and len(call.args) == 1
+        and not call.keywords
+    ):
+        return ast.literal_eval(call.args[0])
+    raise ValueError("expected zone_list.append(<literal>)")
+
+
 def _legacy_upscale_backend(values):
     """Convert old boolean upscale keys, preferring the newer legacy key."""
     def as_bool(value):
@@ -850,28 +904,9 @@ try:
         try:
             (var, value) = line.split("=", 1)
             var = var.strip()
-            value = value.strip()
-            # compatibility with config files from version <= 1.20
-            if value and value[0] in ('"', "'"):
-                value = value[1:]
-            if value and value[-1] in ('"', "'"):
-                value = value[:-1]
             if var not in cfg_vars:
                 continue
-            if cfg_vars[var]["type"] == bool:
-                val = (value.lower() == "true")
-            elif cfg_vars[var]["type"] == list:
-                try:
-                    val = eval(value)
-                except:
-                    continue
-            else:
-                try:
-                    val = cfg_vars[var]["type"](value)
-                except:
-                    continue
-            if "values" in cfg_vars[var] and val not in cfg_vars[var]["values"]:
-                continue
+            val = _parse_config_value(var, value)
 
             if var in legacy_cfg_aliases:
                 legacy_config_values[var] = val
@@ -965,82 +1000,69 @@ class Tile:
                 )
                 raise Exception
 
-    def read_from_config(self, config_file=None):
+    def _find_config(self):
+        for name in (
+            "Ortho4XP_" + FNAMES.short_latlon(self.lat, self.lon) + ".cfg",
+            "Ortho4XP.cfg",
+        ):
+            path = os.path.join(self.build_dir, name)
+            if os.path.isfile(path):
+                return path
+        return None
+
+    def read_from_config(self, config_file=None, *, strict=False):
         if not config_file:
-            config_file = os.path.join(
-                self.build_dir,
-                "Ortho4XP_" + FNAMES.short_latlon(self.lat, self.lon) + ".cfg",
+            config_file = self._find_config()
+        if not config_file:
+            UI.lvprint(
+                0,
+                "CFG error: No config file found for tile",
+                FNAMES.short_latlon(self.lat, self.lon),
             )
-            if not os.path.isfile(config_file):
-                config_file = os.path.join(self.build_dir, "Ortho4XP.cfg")
-                if not os.path.isfile(config_file):
-                    UI.lvprint(
-                        0,
-                        "CFG error: No config file found for tile",
-                        FNAMES.short_latlon(self.lat, self.lon),
-                    )
-                    return 0
+            return 0
+        legacy_config_values = {}
+        configured_vars = set()
         try:
-            f = open(config_file, "r")
-            legacy_config_values = {}
-            configured_vars = set()
-            for line in f.readlines():
-                line = line.strip()
-                if not line:
-                    continue
-                if line[0] == "#":
-                    continue
-                try:
-                    (var, value) = line.split("=", 1)
-                    # compatibility with config files from version <= 1.20
-                    if value and value[0] in ('"', "'"):
-                        value = value[1:]
-                    if value and value[-1] in ('"', "'"):
-                        value = value[:-1]
-                    if cfg_vars[var]["type"] == bool:
-                        val = (value.lower() == "true")
-                    elif cfg_vars[var]["type"] == list:
-                        try:
-                            val = eval(value)
-                        except:
+            with open(config_file, "r") as f:
+                for line_number, line in enumerate(f, 1):
+                    line = line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    var, separator, value = line.partition("=")
+                    var = var.strip()
+                    try:
+                        if _is_legacy_zone_append(line):
+                            var = "zone_list"
+                            val = self.zone_list + [_legacy_zone_item(line)]
+                        elif separator and var in cfg_vars:
+                            val = _parse_config_value(var, value)
+                        else:
                             continue
-                    else:
-                        try:
-                            val = cfg_vars[var]["type"](value)
-                        except:
-                            continue
-                    if "values" in cfg_vars[var] and val not in cfg_vars[var]["values"]:
+                    except (SyntaxError, TypeError, ValueError) as error:
+                        message = f"{config_file}:{line_number}: {var}: {error}"
+                        if strict:
+                            raise ValueError(message) from error
+                        UI.vprint(2, message)
                         continue
                     if var in legacy_cfg_aliases:
                         legacy_config_values[var] = val
                         continue
                     setattr(self, var, val)
                     configured_vars.add(var)
-                except Exception as e:
-                    # compatibility with zone_list config files from 
-                    # version <= 1.20
-                    if "zone_list.append" in line:
-                        try:
-                            item = eval(line.split(".append(")[1][:-1])
-                            self.zone_list.append(item)
-                        except:
-                            pass
-                    else:
-                        UI.vprint(2, e)
-                        pass
-            if "upscale_backend" not in configured_vars:
-                legacy_backend = _legacy_upscale_backend(legacy_config_values)
-                if legacy_backend is not None:
-                    setattr(self, "upscale_backend", legacy_backend)
-            f.close()
-            return 1
-        except:
+        except (OSError, UnicodeError) as error:
+            if strict:
+                raise ValueError(f"{config_file}: {error}") from error
             UI.lvprint(
                 0,
                 "CFG error: Could not read config file for tile",
                 FNAMES.short_latlon(self.lat, self.lon),
             )
             return 0
+        if "upscale_backend" not in configured_vars:
+            legacy_backend = _legacy_upscale_backend(legacy_config_values)
+            if legacy_backend is not None:
+                self.upscale_backend = legacy_backend
+        return 1
 
     def write_to_config(self, config_file = None):
         if not config_file:
@@ -1611,7 +1633,7 @@ class Ortho4XP_Config(tk.Toplevel):
             self.v_[item].set(str(tmp))
 
     def load_tile_cfg(self):
-        zone_list = []
+        loaded_zones = []
         try:
             (lat, lon) = self.parent.get_lat_lon()
         except:
@@ -1641,34 +1663,30 @@ class Ortho4XP_Config(tk.Toplevel):
             if line[0] == "#":
                 continue
             try:
+                if _is_legacy_zone_append(line):
+                    loaded_zones.append(_legacy_zone_item(line))
+                    configured_vars.add("zone_list")
+                    continue
                 (var, value) = line.split("=", 1)
-                # compatibility with config files from version <= 1.20
-                if value and value[0] in ('"', "'"):
-                    value = value[1:]
-                if value and value[-1] in ('"', "'"):
-                    value = value[:-1]
+                var = var.strip()
+                if var == "zone_list":
+                    loaded_zones = _parse_config_value(var, value)
+                    configured_vars.add(var)
+                    continue
+                value = _unquote_config_value(value)
                 if var in legacy_cfg_aliases:
                     legacy_config_values[var] = value
                     continue
                 self.v_[var].set(_config_display_value(var, value))
                 configured_vars.add(var)
-            except Exception as e:
-                # compatibility with zone_list config files from version <= 1.20
-                if "zone_list.append" in line:
-                    try:
-                        exec(line)
-                    except Exception as e:
-                        print(e)
-                        pass
-                else:
-                    UI.vprint(2, e)
-                    pass
+            except (KeyError, SyntaxError, TypeError, ValueError) as e:
+                UI.vprint(2, e)
         if "upscale_backend" not in configured_vars:
             legacy_backend = _legacy_upscale_backend(legacy_config_values)
             if legacy_backend is not None:
                 self.v_["upscale_backend"].set(_config_display_value("upscale_backend", legacy_backend))
-        if not self.v_["zone_list"].get():
-            self.v_["zone_list"].set(str(zone_list))
+        if "zone_list" in configured_vars or not self.v_["zone_list"].get():
+            self.v_["zone_list"].set(str(loaded_zones))
         f.close()
 
     def write_tile_cfg(self):
@@ -1711,11 +1729,8 @@ class Ortho4XP_Config(tk.Toplevel):
                 continue
             try:
                 (var, value) = line.split("=", 1)
-                # compatibility with config files from version <= 1.20
-                if value and value[0] in ('"', "'"):
-                    value = value[1:]
-                if value and value[-1] in ('"', "'"):
-                    value = value[:-1]
+                var = var.strip()
+                value = _unquote_config_value(value)
                 if var in legacy_cfg_aliases:
                     legacy_config_values[var] = value
                     continue
@@ -1789,7 +1804,7 @@ class Ortho4XP_Config(tk.Toplevel):
                 if cfg_vars[var]["type"] == bool:
                     val = (value_str.lower() == "true")
                 elif cfg_vars[var]["type"] == list:
-                    val = eval(value_str)
+                    val = _literal_list(value_str)
                 else:
                     val = cfg_vars[var]["type"](value_str)
                 if "values" in cfg_vars[var] and val not in cfg_vars[var]["values"]:

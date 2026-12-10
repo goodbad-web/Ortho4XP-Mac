@@ -135,9 +135,12 @@ def _canonical_tile(value: str) -> str:
 
 def _version(value) -> Decimal:
     try:
-        return Decimal(str(value))
+        version = Decimal(str(value))
     except (InvalidOperation, TypeError, ValueError) as exc:
         raise MuxpApplyError("invalid MUXP version '{}'".format(value)) from exc
+    if not version.is_finite():
+        raise MuxpApplyError("invalid MUXP version '{}'".format(value))
+    return version
 
 
 def _source_is_ortho4xp(source_dsf: str) -> bool:
@@ -164,10 +167,7 @@ def _strict_read(path: str, tile: str) -> MuxpFile:
     update, error = readMuxpFile(path, LOG_NAME)
     if update is None:
         raise MuxpApplyError("could not read MUXP file {}: {}".format(path, error))
-    try:
-        version = _version(update.get("muxp_version"))
-    except MuxpApplyError:
-        raise
+    version = _version(update.get("muxp_version"))
     if version > _version(MUXP_FILE_DEFS.SUPPORTED_MUXP_FILE_VERSION):
         raise MuxpApplyError(
             "MUXP file version {} is newer than supported {}".format(
@@ -236,18 +236,18 @@ def discover_muxp_files(project_root: str, folder: str, tile: str) -> list[MuxpF
     by_id = {}
     for entry in parsed:
         update_id = entry.update["id"]
-        by_id.setdefault(update_id, []).append(entry)
-    selected = []
-    for update_id, entries in by_id.items():
-        latest_version = max(_version(entry.update["version"]) for entry in entries)
-        latest = [entry for entry in entries if _version(entry.update["version"]) == latest_version]
-        if len({entry.sha256 for entry in latest}) > 1:
+        version = _version(entry.update["version"])
+        versions = by_id.setdefault(update_id, {})
+        previous = versions.get(version)
+        if previous is not None and previous.sha256 != entry.sha256:
             raise MuxpApplyError(
                 "same MUXP id/version has different contents: {} {}".format(
-                    update_id, latest_version
+                    update_id, version
                 )
             )
-        selected.append(sorted(latest, key=lambda entry: entry.relative_path)[0])
+        if previous is None or entry.relative_path < previous.relative_path:
+            versions[version] = entry
+    selected = [versions[max(versions)] for versions in by_id.values()]
     return sorted(selected, key=lambda entry: entry.relative_path.casefold())
 
 
@@ -378,7 +378,12 @@ def apply_muxp_to_dsf(
         )
         runner.msg_queue = queue
         process_started = time.perf_counter()
-        error = runner.processMuxp(entry.path, update)
+        try:
+            error = runner.processMuxp(entry.path, update)
+        except ValueError as exc:
+            raise MuxpApplyError(
+                "MUXP command processing failed for {}: {}".format(entry.relative_path, exc)
+            ) from exc
         queue.finish()
         if error:
             raise MuxpApplyError(
@@ -421,7 +426,11 @@ def apply_muxp_to_dsf(
     base_manifest["command_timings"] = all_timings
     if applied:
         write_started = time.perf_counter()
-        if dsf.write(dsf_path) != 0:
+        try:
+            write_result = dsf.write(dsf_path)
+        except (OSError, ValueError) as exc:
+            raise MuxpApplyError("could not write staged DSF {}: {}".format(dsf_path, exc)) from exc
+        if write_result != 0:
             raise MuxpApplyError("could not write staged DSF {}".format(dsf_path))
         base_manifest["write_ms"] = round((time.perf_counter() - write_started) * 1000.0, 3)
         base_manifest["result"] = "applied"
@@ -438,11 +447,17 @@ def write_manifest(tile_build_dir: str, manifest: dict) -> str:
     """Atomically publish the tile-local MUXP manifest."""
     destination = os.path.join(tile_build_dir, "Ortho4XP_muxp.json")
     temporary = destination + ".tmp"
-    os.makedirs(tile_build_dir, exist_ok=True)
-    with open(temporary, "w", encoding="utf-8") as stream:
-        json.dump(manifest, stream, ensure_ascii=False, sort_keys=True, indent=2)
-        stream.write("\n")
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temporary, destination)
+    try:
+        os.makedirs(tile_build_dir, exist_ok=True)
+        with open(temporary, "w", encoding="utf-8") as stream:
+            json.dump(manifest, stream, ensure_ascii=False, sort_keys=True, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, destination)
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
     return destination

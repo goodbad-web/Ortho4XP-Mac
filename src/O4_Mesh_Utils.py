@@ -1,8 +1,11 @@
 import time
 import sys
 import os
+import json
 import pickle
+import queue
 import subprocess
+import threading
 import numpy
 import requests
 from math import sqrt, cos, pi
@@ -592,6 +595,73 @@ def extract_mesh_to_obj(
 
 
 ################################################################################
+def _cached_alt_matches(filename, dem):
+    filename = os.fspath(filename)
+    stamp = dem._file_stamp(filename)
+    if stamp is None or stamp["size"] != 4 * dem.nxdem * dem.nydem:
+        return False
+    try:
+        with open(filename + ".json", encoding="utf-8") as stream:
+            signature = json.load(stream)
+    except FileNotFoundError:
+        UI.vprint(0, "WARNING: Legacy elevation cache has no DEM signature:", filename)
+        if dem._strict_custom:
+            # Older GSI caches could contain the NoData sentinel.
+            with open(filename, "rb") as stream:
+                while True:
+                    values = numpy.fromfile(stream, dtype=numpy.float32, count=1048576)
+                    if not values.size:
+                        break
+                    if not numpy.isfinite(values).all() or (values == dem.nodata).any():
+                        return False
+        return True
+    except (OSError, ValueError):
+        return False
+    return signature == {"dem": dem.raster_signature(), "raster": stamp}
+
+
+def _run_triangle4xp(command):
+    if UI.is_cancel_requested():
+        return
+    with subprocess.Popen(
+        command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+    ) as process:
+        lines = queue.Queue()
+        eof = object()
+
+        def read_output():
+            try:
+                for line in process.stdout:
+                    lines.put(line)
+            finally:
+                lines.put(eof)
+
+        reader = threading.Thread(target=read_output, daemon=True)
+        reader.start()
+        output_closed = False
+        try:
+            while not UI.is_cancel_requested():
+                try:
+                    if output_closed:
+                        return process.wait(timeout=0.1)
+                    line = lines.get(timeout=0.1)
+                    if line is eof:
+                        output_closed = True
+                    else:
+                        print(line.decode("utf-8", errors="replace").rstrip("\r\n"))
+                except (queue.Empty, subprocess.TimeoutExpired):
+                    continue
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+            reader.join()
+
+
 def build_mesh(tile):
     if not UI.is_building_all:
         UI.initialize_build_log(tile.build_dir, tile)
@@ -648,16 +718,17 @@ def _build_mesh(tile):
             tile.dem = DEM.DEM(
                 tile.lat, tile.lon, source, fill_nodata, info_only=True
             )
-            if (
-                not os.path.getsize(alt_file)
-                == 4 * tile.dem.nxdem * tile.dem.nydem
-            ):
+            tile.dem.check_mesh_extent()
+            if not _cached_alt_matches(alt_file, tile.dem):
                 UI.exit_message_and_bottom_line(
                     "\nERROR: Cached raster elevation does not match the ",
                     "current custom DEM specs.\n       You must run Step 1 ",
                     "and Step 2 with the same elevation base.",
                 )
                 return 0
+        except DEM.DEMError as e:
+            UI.exit_message_and_bottom_line("\nERROR:", str(e))
+            return 0
         except Exception as e:
             print(e)
             UI.exit_message_and_bottom_line(
@@ -678,19 +749,21 @@ def _build_mesh(tile):
             tile.dem = DEM.DEM(
                 tile.lat, tile.lon, source, fill_nodata=False, info_only=True
             )
-            if (
-                not os.path.isfile(alt_file)
-                or not os.path.getsize(alt_file)
-                == 4 * tile.dem.nxdem * tile.dem.nydem
-            ):
+            if tile.dem._strict_custom:
+                tile.dem._mesh_fill_nodata = tile.fill_nodata or "to zero"
+            tile.dem.check_mesh_extent()
+            if not _cached_alt_matches(alt_file, tile.dem):
                 tile.dem = DEM.DEM(
                     tile.lat,
                     tile.lon,
                     source,
-                    fill_nodata=False,
+                    fill_nodata=tile.dem._mesh_fill_nodata,
                     info_only=False,
                 )
                 tile.dem.write_to_file(FNAMES.alt_file(tile))
+        except DEM.DEMError as e:
+            UI.exit_message_and_bottom_line("\nERROR:", str(e))
+            return 0
         except Exception as e:
             print(e)
             UI.exit_message_and_bottom_line(
@@ -765,21 +838,11 @@ def _build_mesh(tile):
     tile.dem = None
     UI.vprint(1, "-> Start of the mesh algorithm Triangle4XP.")
     UI.vprint(2, "   Mesh command:", " ".join(mesh_cmd))
-    fingers_crossed = subprocess.Popen(
-        mesh_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0
-    )
-    while True:
-        line = fingers_crossed.stdout.readline()
-        if not line:
-            break
-        else:
-            try:
-                print(line.decode("utf-8")[:-1])
-            except:
-                pass
-    time.sleep(0.3)
-    fingers_crossed.poll()
-    if fingers_crossed.returncode:
+    returncode = _run_triangle4xp(mesh_cmd)
+    if returncode is None or UI.is_cancel_requested():
+        UI.exit_message_and_bottom_line()
+        return 0
+    if returncode:
         UI.vprint(
             0,
             "\nWARNING: Triangle4XP could not achieve the requested quality ",
@@ -788,21 +851,11 @@ def _build_mesh(tile):
             "(i.e. min_angle=0).",
         )
         mesh_cmd[1] = make_tri_option(0)
-        fingers_crossed = subprocess.Popen(
-            mesh_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0
-        )
-        while True:
-            line = fingers_crossed.stdout.readline()
-            if not line:
-                break
-            else:
-                try:
-                    print(line.decode("utf-8")[:-1])
-                except:
-                    pass
-        time.sleep(0.3)
-        fingers_crossed.poll()
-        if fingers_crossed.returncode:
+        returncode = _run_triangle4xp(mesh_cmd)
+        if returncode is None or UI.is_cancel_requested():
+            UI.exit_message_and_bottom_line()
+            return 0
+        if returncode:
             UI.exit_message_and_bottom_line(
                 "\nERROR: Triangle4XP really couldn't make it !\n\n",
                 "If the reason is not due to the limited amount of ",
@@ -853,6 +906,10 @@ def _build_mesh(tile):
         try:
             os.remove(FNAMES.alt_file(tile))
         except:
+            pass
+        try:
+            os.remove(alt_file + ".json")
+        except OSError:
             pass
         try:
             os.remove(FNAMES.input_node_file(tile))

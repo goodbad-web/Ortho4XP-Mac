@@ -922,12 +922,14 @@ def build_airport_array(tile, dico_airports):
 
 ################################################################################
 def smooth_raster_over_airports(tile, dico_airports, preserve_boundary=True):
-    max_pix = tile.apt_smoothing_pix
+    # Bound both the restoration strips and the cost of the smoothing kernel.
+    limit = min(128, (min(tile.dem.alt_dem.shape) - 1) // 2)
+    max_pix = max(0, min(tile.apt_smoothing_pix, limit))
     for airport in dico_airports:
         if "smoothing_pix" in dico_airports[airport]:
             try:
                 max_pix = max(
-                    int(dico_airports[airport]["smoothing_pix"]), max_pix
+                    min(int(dico_airports[airport]["smoothing_pix"]), limit), max_pix
                 )
             except:
                 pass
@@ -957,7 +959,8 @@ def smooth_raster_over_airports(tile, dico_airports, preserve_boundary=True):
             )
         except:
             pix = tile.apt_smoothing_pix
-        if not pix:
+        pix = min(pix, limit)
+        if pix <= 0:
             continue
         (xmin, ymin, xmax, ymax) = dico_airports[airport]["boundary"].bounds
         colmin = max(floor((xmin - x0) / xstep) - pix, 0)
@@ -1304,7 +1307,7 @@ def encode_runways_taxiways_and_aprons(
                 )
                 way = numpy.round(VECT.refine_way(way, 15), 7)
                 apron_pol = geometry.Polygon(way)
-                if not apron_pol.is_empty and runway_pol.is_valid:
+                if not apron_pol.is_empty and apron_pol.is_valid:
                     alti_way = numpy.array(
                         [
                             VECT.weighted_alt(node, alt_idx, alt_dico, tile.dem)

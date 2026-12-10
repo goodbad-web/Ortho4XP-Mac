@@ -1,5 +1,5 @@
 from pathlib import Path
-from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor
 import zipfile
 import re
 import time
@@ -233,10 +233,10 @@ def insert_tile(
 
     # No overlap
     if (
-        lat1 <= LAT_S
-        or lat0 >= LAT_N
-        or lon1 <= LON_W
-        or lon0 >= LON_E
+        lat1 < LAT_S
+        or lat0 > LAT_N
+        or lon1 < LON_W
+        or lon0 > LON_E
     ):
         return 0
 
@@ -348,19 +348,11 @@ def insert_tile(
 
     # Prevent extending data outside source bounds
     valid_x = (
-        (xi_float >= -0.5)
-        & (
-            xi_float
-            <= nx - 0.5
-        )
+        (target_lons >= lon0) & (target_lons <= lon1)
     )
 
     valid_y = (
-        (yi_float >= -0.5)
-        & (
-            yi_float
-            <= ny - 0.5
-        )
+        (target_lats >= lat0) & (target_lats <= lat1)
     )
 
     xi = np.clip(
@@ -505,10 +497,10 @@ def process_zip(zpath):
                 ) = result
 
                 if (
-                    lat1 <= LAT_S
-                    or lat0 >= LAT_N
-                    or lon1 <= LON_W
-                    or lon0 >= LON_E
+                    lat1 < LAT_S
+                    or lat0 > LAT_N
+                    or lon1 < LON_W
+                    or lon0 > LON_E
                 ):
                     continue
 
@@ -589,12 +581,11 @@ def process_group(
                 process_zip,
                 path,
             ): path
-            for path in zip_files
+            for path in sorted(zip_files)
         }
 
-        for future in as_completed(
-            future_map
-        ):
+        # Use the same precedence on both sides of a shared HGT edge.
+        for future in future_map:
 
             zpath = future_map[
                 future

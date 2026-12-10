@@ -1263,7 +1263,8 @@ def weighted_alt(node, alt_idx, alt_dico, dem):
     eps2 = 0.0003
     alti = 0
     weights = 0
-    (x, y) = (node[0] * scalx, node[1])
+    (tile_x, y) = node
+    x = tile_x * scalx
     pt = geometry.Point((x, y))
     for idx in sorted(
         alt_idx.intersection((x - eps1, y - eps1, x + eps1, y + eps1)),
@@ -1283,8 +1284,9 @@ def weighted_alt(node, alt_idx, alt_dico, dem):
         weights += weight
     if weights < 1e-6:
         return dem.alt(node)
-    if x < eps2 or x > 1 - eps2 or y < eps2 or y > 1 - eps2:
-        alpha = min(x / eps2, (1 - x) / eps2, y / eps2, (1 - y) / eps2)
+    edge_distance = min(tile_x, 1 - tile_x, y, 1 - y)
+    if edge_distance < eps2:
+        alpha = max(0, edge_distance / eps2)
         return alpha * alti / weights + (1 - alpha) * dem.alt(node)
     else:
         return alti / weights
