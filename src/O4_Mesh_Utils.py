@@ -617,7 +617,16 @@ def _cached_alt_matches(filename, dem):
         return True
     except (OSError, ValueError):
         return False
-    return signature == {"dem": dem.raster_signature(), "raster": stamp}
+    if not isinstance(signature, dict) or not isinstance(signature.get("raster"), dict):
+        return False
+    # Build transactions restore .alt with shutil.copy2, which keeps size and
+    # mtime_ns but not the inode, so the inode is not part of cache identity.
+    def raster_identity(raster_stamp):
+        return {key: raster_stamp.get(key) for key in ("size", "mtime_ns")}
+
+    return signature.get("dem") == dem.raster_signature() and raster_identity(
+        signature["raster"]
+    ) == raster_identity(stamp)
 
 
 def _run_triangle4xp(command):

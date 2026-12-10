@@ -197,6 +197,35 @@ def test_dem_signature_distinguishes_same_size_rasters_and_vrt_sources(tmp_path)
     assert not MESH._cached_alt_matches(alt, first_dem)
 
 
+def test_alt_signature_survives_transaction_copy2_restore(tmp_path):
+    import shutil
+
+    vrt = _vrt(tmp_path / "gsi_dem.vrt", np.full((4, 4), 125))
+    alt = tmp_path / "data.alt"
+    DEM.DEM(34, 132, str(vrt)).write_to_file(alt)
+    dem = DEM.DEM(34, 132, str(vrt), info_only=True)
+    assert MESH._cached_alt_matches(alt, dem)
+
+    # _BuildTransaction snapshots and restores non-DDS files with copy2,
+    # which preserves size and mtime_ns but assigns a new inode.
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    for name in ("data.alt", "data.alt.json"):
+        shutil.copy2(tmp_path / name, snapshot / name)
+    inode_before = os.stat(alt).st_ino
+    for name in ("data.alt", "data.alt.json"):
+        (tmp_path / name).unlink()
+        shutil.copy2(snapshot / name, tmp_path / name)
+    assert os.stat(alt).st_ino != inode_before
+    assert MESH._cached_alt_matches(alt, dem)
+
+    # A genuinely rewritten raster of the same size is still rejected.
+    stat = os.stat(alt)
+    np.full((4, 4), 200, dtype=np.float32).tofile(alt)
+    os.utime(alt, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+    assert not MESH._cached_alt_matches(alt, dem)
+
+
 def test_legacy_geotiff_rejects_completely_unparseable_input(tmp_path, monkeypatch):
     archive = tmp_path / "FG-GML-5232-66-00-DEM10B-20250101.zip"
     with zipfile.ZipFile(archive, "w") as stream:
